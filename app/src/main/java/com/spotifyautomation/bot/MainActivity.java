@@ -8,9 +8,9 @@ import android.util.Log;
 import android.view.View;
 import android.widget.TextView;
 
-import androidx.activity.ComponentActivity;
+import androidx.appcompat.app.AppCompatActivity;
 
-public class MainActivity extends ComponentActivity {
+public class MainActivity extends AppCompatActivity {
     private static final String TAG = "SpotifyBot";
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private TextView backendStatusLabel;

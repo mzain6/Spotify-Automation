@@ -61,8 +61,23 @@ public class BackendSocketService extends Service {
         @Override
         public void run() {
             if (destroyed.get()) return;
-            reconnectDelayMs = Math.min(reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
+            // Exponential backoff logic
             connectSocketInternal();
+            reconnectDelayMs = Math.min(reconnectDelayMs * 2, MAX_RECONNECT_DELAY_MS);
+        }
+    };
+
+    private final CommandQueue commandQueue = new CommandQueue();
+    private final Handler heartbeatHandler = new Handler(Looper.getMainLooper());
+    private final Runnable heartbeatRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (webSocket != null && helloAcked.get()) {
+                try {
+                    webSocket.send(new JSONObject().put("type", "HEARTBEAT").toString());
+                } catch (Exception ignored) {}
+            }
+            heartbeatHandler.postDelayed(this, 30000L);
         }
     };
 
@@ -139,12 +154,14 @@ public class BackendSocketService extends Service {
         }
 
         setConnectionStatus(ConnectionStatus.CONNECTING);
+        String apkInstanceId = getOrCreateApkInstanceId();
 
         try {
             String encodedId = URLEncoder.encode(apkInstanceId, "UTF-8").replace("+", "%20");
             String wsUrl = "ws://" + host + ":" + port + "/ws/device/" + encodedId;
             Request request = new Request.Builder().url(wsUrl).build();
             helloAcked.set(false);
+            heartbeatHandler.removeCallbacks(heartbeatRunnable);
 
             webSocket = client.newWebSocket(request, new WebSocketListener() {
                 @Override
@@ -183,10 +200,14 @@ public class BackendSocketService extends Service {
                         String type = payload.optString("type");
                         if ("HELLO_ACK".equals(type)) {
                             helloAcked.set(true);
+                            reconnectDelayMs = 1000L; // Reset backoff on successful handshake
                             setConnectionStatus(ConnectionStatus.CONNECTED);
                             Log.i(TAG, "[" + System.currentTimeMillis() + "] [HELLO_ACK] [SUCCESS]");
+                            heartbeatHandler.postDelayed(heartbeatRunnable, 30000L);
+                            processNextCommand(); // Check if there are pending commands
                         } else if ("DISPATCH_COMMAND".equals(type)) {
-                            handleDispatch(webSocket, payload);
+                            commandQueue.add(payload);
+                            processNextCommand();
                         }
                     } catch (Exception e) {
                         Log.e(TAG, "[WS_MESSAGE_PARSE_ERROR] " + e.getMessage());
@@ -232,14 +253,21 @@ public class BackendSocketService extends Service {
         }
     }
 
-    private void handleDispatch(WebSocket webSocket, JSONObject payload) {
-        String commandId = payload.optString("command_id", "");
-        String commandType = payload.optString("command_type", "");
-        String issuedAtRaw = payload.optString("issued_at", "");
-        int ttl = payload.optInt("ttl", 30);
+    private void processNextCommand() {
+        if (webSocket == null || !helloAcked.get()) return;
+        
+        final JSONObject payload = commandQueue.next();
+        if (payload == null) return;
+
+        final String commandId = payload.optString("command_id", "");
+        final String commandType = payload.optString("command_type", "");
+        final String issuedAtRaw = payload.optString("issued_at", "");
+        final int ttl = payload.optInt("ttl", 30);
 
         if (commandId.isEmpty() || commandType.isEmpty()) {
-            Log.e(TAG, "[" + System.currentTimeMillis() + "] [DISPATCH] [FAILED] reason_code=INVALID_PAYLOAD");
+            Log.e(TAG, "[DISPATCH] [FAILED] reason_code=INVALID_PAYLOAD");
+            commandQueue.completed();
+            processNextCommand();
             return;
         }
 
@@ -247,33 +275,46 @@ public class BackendSocketService extends Service {
 
         try {
             webSocket.send(new JSONObject().put("type", "STEP_STARTED").put("command_id", commandId).toString());
-            Log.i(TAG, "[" + System.currentTimeMillis() + "] [STEP_STARTED] [SUCCESS] command_id=" + commandId);
+            Log.i(TAG, "[STEP_STARTED] command_id=" + commandId);
         } catch (Exception e) {
             Log.e(TAG, "[STEP_STARTED] send_failed=" + e.getMessage());
+            commandQueue.completed();
             return;
         }
 
-        SpotifyUiAutomation.runLikeDispatch(getApplicationContext(), issuedAtMs, ttl, (outcome, trackName, alreadyLiked, likeState) -> {
+        SpotifyUiAutomation.runLikeDispatch(getApplicationContext(), payload, (outcome, trackName, alreadyLiked, likeState) -> {
             try {
-                if ("LIKED".equals(outcome)) {
-                    JSONObject ok = new JSONObject()
-                            .put("type", "STEP_OK")
-                            .put("command_id", commandId)
-                            .put("track_name", trackName != null ? trackName : "")
-                            .put("already_liked", alreadyLiked)
-                            .put("like_state", likeState != null ? likeState : "");
-                    webSocket.send(ok.toString());
-                    Log.i(TAG, "[" + System.currentTimeMillis() + "] [STEP_OK] [SUCCESS] track=" + trackName);
-                } else {
-                    sendStepFailed(webSocket, commandId, outcome);
+                if (webSocket != null) {
+                    if ("LIKED".equals(outcome)) {
+                        JSONObject ok = new JSONObject()
+                                .put("type", "STEP_OK")
+                                .put("command_id", commandId)
+                                .put("track_name", trackName != null ? trackName : "")
+                                .put("already_liked", alreadyLiked)
+                                .put("like_state", likeState != null ? likeState : "");
+                        webSocket.send(ok.toString());
+                    } else if ("NAV_OK".equals(outcome)) {
+                        JSONObject ok = new JSONObject()
+                                .put("type", "STEP_OK")
+                                .put("command_id", commandId)
+                                .put("step_name", "Opened Search Page");
+                        webSocket.send(ok.toString());
+                    } else {
+                        sendStepFailed(webSocket, commandId, outcome);
+                    }
+                    webSocket.send(new JSONObject().put("type", "COMMAND_DONE").put("command_id", commandId).toString());
                 }
-
-                webSocket.send(new JSONObject().put("type", "COMMAND_DONE").put("command_id", commandId).toString());
-                Log.i(TAG, "[" + System.currentTimeMillis() + "] [COMMAND_DONE] [SUCCESS] command_id=" + commandId);
             } catch (Exception e) {
                 Log.e(TAG, "[DISPATCH_CALLBACK] error=" + e.getMessage());
+            } finally {
+                commandQueue.completed();
+                mainHandler.post(this::processNextCommand);
             }
         });
+    }
+
+    private void handleDispatch(WebSocket webSocket, JSONObject payload) {
+        // Obsolete, replaced by commandQueue and processNextCommand
     }
 
     private void sendStepFailed(WebSocket webSocket, String commandId, String reason) {

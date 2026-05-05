@@ -3,6 +3,7 @@ package com.spotifyautomation.bot;
 import android.accessibilityservice.AccessibilityService;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.Bundle;
 import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -11,8 +12,11 @@ import java.util.List;
 
 public class SpotifyAccessibilityService extends AccessibilityService {
 
-    /** Global reference for WebSocket-driven automation (main-thread UI reads). */
     public static volatile SpotifyAccessibilityService sInstance;
+
+    public static SpotifyAccessibilityService getInstance() {
+        return sInstance;
+    }
 
     /** Whether this accessibility service is currently bound (UI status dot). */
     public static boolean isAccessibilityActive() {
@@ -21,6 +25,17 @@ public class SpotifyAccessibilityService extends AccessibilityService {
     public static volatile boolean spotifyInForeground = false;
     public static volatile boolean spotifyContentReady = false;
     public static volatile AccessibilityNodeInfo spotifyWindowRoot = null;
+
+    public AccessibilityNodeInfo getRootNode() {
+        return getRootInActiveWindow();
+    }
+
+    public boolean setText(AccessibilityNodeInfo node, String text) {
+        if (node == null) return false;
+        Bundle arguments = new Bundle();
+        arguments.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+        return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments);
+    }
 
     private static final String TAG = "SpotifyBot";
     private static final String SPOTIFY_PACKAGE = "com.spotify.music";

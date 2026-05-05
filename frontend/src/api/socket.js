@@ -84,6 +84,11 @@ export function connectFrontendSocket() {
   };
 
   ws.onmessage = (event) => {
+    // Only emit if this is the current active socket
+    if (event.target !== ws) {
+      try { event.target.close(); } catch(e) {}
+      return;
+    }
     try {
       const data = JSON.parse(event.data);
       if (data.type === "PONG" && pingInFlight && data.id === pingInFlight.id) {

@@ -183,7 +183,9 @@ async def build_device_registry() -> list[dict]:
         # Hide legacy mDNS/tls alias entries from UI registry; they are often stale
         # and can appear as confusing duplicates of the same physical phone.
         if _is_mdns_tls_alias(device_id):
-            continue
+            # We used to skip these to avoid duplicates, but if it's the only way 
+            # to reach the device, we must show it. The UI can handle duplicates better than being invisible.
+            pass
         serial = id_to_serial.get(device_id, "")
         status = (
             "online"
@@ -203,7 +205,7 @@ async def build_device_registry() -> list[dict]:
         if ws_device_id in seen_ids:
             continue
         if _is_mdns_tls_alias(ws_device_id):
-            continue
+            pass
         apk_instance_id = device_to_apk_instance.get(ws_device_id, "")
         label = await _label_for_apk_instance(apk_instance_id, ws_device_id)
         registry.append({"device_id": ws_device_id, "label": label, "status": "online"})

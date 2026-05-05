@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Navigate, Route, Routes, Link, useNavigate } from "react-router-dom";
 
 import { clearToken, getToken } from "../api/auth";
 import { createTask, deleteTask, getTasks, sendRunCommand } from "../api/client";
@@ -71,18 +71,66 @@ function IconLike() {
   );
 }
 
+const ACTION_LABELS = {
+  LIKE_CURRENT_TRACK:  "Like current track on Spotify",
+  spotify_like:        "Like current track on Spotify",
+  LIKE_CURRENT_SONG:   "Like current track on Spotify",
+  SEARCH_AND_PLAY:     "Search and play on Spotify",
+  FOLLOW_ARTIST:       "Follow the artist on Spotify",
+  FOLLOW_PLAYLIST:     "Follow a playlist on Spotify",
+  SAVE_TO_LIBRARY:     "Save current track to library",
+  SKIP_TRACK:          "Skip track with probability",
+  ADD_TO_PLAYLIST:     "Add current track to playlist",
+  CREATE_PLAYLIST:     "Create a new playlist",
+  OPEN_SEARCH:         "Open Spotify Search Page",
+};
+
+const NEEDS_QUERY = new Set([
+  "SEARCH_AND_PLAY",
+  "FOLLOW_ARTIST",
+  "FOLLOW_PLAYLIST",
+  "ADD_TO_PLAYLIST",
+  "PLAY_FROM_ARTIST",
+  "PLAY_FROM_ALBUM",
+  "PLAY_FROM_PLAYLIST",
+]);
+
+const NEEDS_PLAY_MODE = new Set([
+  "PLAY_FROM_ARTIST"
+]);
+
 function subtitleForAction(actionType) {
-  if (!actionType) {
-    return "Custom action";
-  }
-  const t = String(actionType);
-  if (/like/i.test(t)) {
-    return "Like current track on Spotify";
-  }
-  if (/play/i.test(t)) {
-    return "Playback control";
-  }
-  return t.replace(/_/g, " ");
+  if (!actionType) return "Custom action";
+  return ACTION_LABELS[actionType] || String(actionType).replace(/_/g, " ");
+}
+
+function TaskTimeline({ feedback }) {
+  if (!feedback || !feedback.steps || feedback.steps.length === 0) return null;
+
+  return (
+    <div className={styles.timeline}>
+      {feedback.steps.map((step, idx) => {
+        const isLatest = idx === feedback.steps.length - 1;
+        const isRunning = feedback.state === "running" || feedback.state === "sending";
+        return (
+          <div
+            key={step.id}
+            className={`${styles.stepRow}${isLatest && isRunning ? " " + styles.pulse : ""}`}
+            data-type={step.type}
+          >
+            <div className={styles.stepIndicator}>
+              <div className={styles.stepDot} />
+              {!isLatest && <div className={styles.stepLine} />}
+            </div>
+            <div className={styles.stepContent}>
+              <span className={styles.stepText}>{step.text}</span>
+              <span className={styles.stepTime}>{step.time}</span>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 export default function DashboardPage() {
@@ -94,8 +142,16 @@ export default function DashboardPage() {
   const [tasks, setTasks] = useState([]);
   const [tasksLoading, setTasksLoading] = useState(true);
   const [completedOutputs, setCompletedOutputs] = useState([]);
-  const [taskName, setTaskName] = useState("Like current song");
-  const [actionType, setActionType] = useState("spotify_like");
+  const [taskName, setTaskName] = useState("");
+  const [actionType, setActionType] = useState("LIKE_CURRENT_TRACK");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [playDuration, setPlayDuration] = useState("30");
+  const [skipProbability, setSkipProbability] = useState("0.1");
+  const [dailyLimit, setDailyLimit] = useState("");
+  const [hourlyLimit, setHourlyLimit] = useState("");
+  const [playMode, setPlayMode] = useState("CATALOG");
+  const [searchFilter, setSearchFilter] = useState("SONG"); // SONG, PLAYLIST, ARTIST
+  const [formErrors, setFormErrors] = useState({});
   const [runFeedback, setRunFeedback] = useState({});
   /** command_id from /send_command -> task id (for WS STEP_* updates). */
   const pendingTaskByCommandRef = useRef(new Map());
@@ -106,16 +162,27 @@ export default function DashboardPage() {
 
   const pushCompletedOutput = useCallback((taskId, taskName, text) => {
     const outputId = `${taskId}-${Date.now()}`;
-    setCompletedOutputs((prev) => [
-      {
-        id: outputId,
-        taskId,
-        taskName,
-        text,
-        createdAt: Date.now(),
-      },
-      ...prev,
-    ]);
+    setCompletedOutputs((prev) => {
+      // Prevent exact duplicates if they arrive within 5 seconds of each other
+      const isDuplicate = prev.some(
+        (entry) =>
+          entry.taskId === taskId &&
+          entry.text === text &&
+          Date.now() - entry.createdAt < 5000
+      );
+      if (isDuplicate) return prev;
+
+      return [
+        {
+          id: outputId,
+          taskId,
+          taskName,
+          text,
+          createdAt: Date.now(),
+        },
+        ...prev,
+      ];
+    });
     const timerId = window.setTimeout(() => {
       setCompletedOutputs((prev) => prev.filter((entry) => entry.id !== outputId));
       completedOutputTimersRef.current.delete(outputId);
@@ -168,50 +235,57 @@ export default function DashboardPage() {
       const cmdId = msg.command_id;
       if (cmdId && pendingTaskByCommandRef.current.has(cmdId)) {
         const taskId = pendingTaskByCommandRef.current.get(cmdId);
-        if (msg.type === "STEP_STARTED") {
-          setRunFeedback((prev) => ({
-            ...prev,
-            [taskId]: { state: "running", text: "Executing on phone…" },
-          }));
-        } else if (msg.type === "STEP_OK") {
-          const taskName = taskMetaByIdRef.current.get(taskId)?.task_name || `Task ${taskId}`;
-          const name = msg.track_name || "current track";
-          const text =
-            msg.like_state === "already_liked" || msg.already_liked
-              ? `Already liked: ${name}`
-              : `Liked: ${name}`;
-          pushCompletedOutput(taskId, taskName, text);
-          setTasks((prevTasks) => prevTasks.filter((task) => task.id !== taskId));
-          setRunFeedback((prev) => ({
-            ...prev,
-            [taskId]: { state: "ok", text },
-          }));
-        } else if (msg.type === "STEP_FAILED") {
-          setRunFeedback((prev) => ({
-            ...prev,
-            [taskId]: {
-              state: "fail",
-              text: `Failed: ${msg.reason_code || "UNKNOWN"}`,
-            },
-          }));
-        } else if (msg.type === "COMMAND_DONE") {
-          pendingTaskByCommandRef.current.delete(cmdId);
+        // We need a helper to update feedback steps
+        const addStep = (type, text, state) => {
           setRunFeedback((prev) => {
-            const cur = prev[taskId];
-            if (cur?.state === "fail") {
-              return prev;
-            }
+            const current = prev[taskId] || { steps: [] };
             return {
               ...prev,
               [taskId]: {
-                state: "ok",
-                text:
-                  cur?.text?.startsWith("Liked") || cur?.text?.startsWith("Already")
-                    ? cur.text
-                    : "Finished.",
+                state: state || current.state,
+                steps: [
+                  ...current.steps,
+                  {
+                    id: Math.random().toString(36).substr(2, 9),
+                    type,
+                    text,
+                    time: new Date().toLocaleTimeString([], {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                      second: "2-digit",
+                    }),
+                  },
+                ],
               },
             };
           });
+        };
+
+        if (msg.type === "STEP_STARTED") {
+          addStep("START", msg.step_name || "Starting step...", "running");
+        } else if (msg.type === "STEP_OK") {
+          const name = msg.track_name || "";
+          const detail = name ? `: ${name}` : "";
+          addStep("OK", (msg.step_name || "Step successful") + detail, "running");
+
+          // Only move to "Recent successful runs" if it's a LIKE task
+          const taskMeta = taskMetaByIdRef.current.get(taskId);
+          const isLikeTask = taskMeta?.action_type?.includes("LIKE");
+          
+          if (isLikeTask && (msg.like_state || msg.already_liked)) {
+            const taskName = taskMeta?.task_name || `Task ${taskId}`;
+            const text =
+              msg.like_state === "already_liked" || msg.already_liked
+                ? `Already liked${detail}`
+                : `Liked${detail}`;
+            pushCompletedOutput(taskId, taskName, text);
+            setTasks((prevTasks) => prevTasks.filter((task) => task.id !== taskId));
+          }
+        } else if (msg.type === "STEP_FAILED") {
+          addStep("FAIL", "Failed: " + (msg.reason_code || "UNKNOWN"), "fail");
+        } else if (msg.type === "COMMAND_DONE") {
+          pendingTaskByCommandRef.current.delete(cmdId);
+          addStep("DONE", "Task completed", "ok");
         }
       }
       if (msg.type === "DEVICE_REGISTRY") {
@@ -288,15 +362,48 @@ export default function DashboardPage() {
     }
   }
 
+  function validateForm() {
+    const errors = {};
+    if (!taskName.trim()) {
+      errors.taskName = "Task name is required";
+    }
+    if (NEEDS_QUERY.has(actionType) && !searchQuery.trim()) {
+      errors.searchQuery = "Search query is required for this action";
+    }
+    const skip = parseFloat(skipProbability);
+    if (skipProbability !== "" && (isNaN(skip) || skip < 0 || skip > 1)) {
+      errors.skipProbability = "Must be between 0 and 1";
+    }
+    setFormErrors(errors);
+    return Object.keys(errors).length === 0;
+  }
+
   async function handleCreateTask(e) {
     e.preventDefault();
+    if (!validateForm()) return;
+    const actionParams = {};
+    if (playDuration !== "") actionParams.play_duration = Number(playDuration);
+    if (skipProbability !== "") actionParams.skip_probability = Number(skipProbability);
+    if (dailyLimit !== "") actionParams.daily_limit = Number(dailyLimit);
+    if (hourlyLimit !== "") actionParams.hourly_limit = Number(hourlyLimit);
     try {
       await createTask({
-        task_name: taskName.trim() || "Untitled",
+        task_name: taskName.trim(),
         action_type: actionType,
-        search_query: "",
-        action_params: {},
+        search_query: searchQuery.trim(),
+        action_params: {
+          ...actionParams,
+          play_mode: NEEDS_PLAY_MODE.has(actionType) ? playMode : undefined,
+          search_filter: NEEDS_QUERY.has(actionType) ? searchFilter : undefined
+        },
       });
+      setTaskName("");
+      setSearchQuery("");
+      setPlayDuration("30");
+      setSkipProbability("0.1");
+      setDailyLimit("");
+      setHourlyLimit("");
+      setFormErrors({});
       await loadTasks();
     } catch {
       /* optional toast */
@@ -310,7 +417,17 @@ export default function DashboardPage() {
     const deviceId = selectedDevices[0];
     setRunFeedback((prev) => ({
       ...prev,
-      [taskId]: { state: "sending", text: "Sending…" },
+      [taskId]: {
+        state: "sending",
+        steps: [
+          {
+            id: "init",
+            type: "START",
+            text: "Sending command to backend...",
+            time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+          },
+        ],
+      },
     }));
     try {
       const { data } = await sendRunCommand(taskId, deviceId);
@@ -318,14 +435,25 @@ export default function DashboardPage() {
       if (commandId) {
         pendingTaskByCommandRef.current.set(commandId, taskId);
       }
-      setRunFeedback((prev) => ({
-        ...prev,
-        [taskId]: {
-          state: "running",
-          text: `Run ${data.run_id?.slice(0, 8) ?? ""}… — waiting for phone…`,
-          commandId,
-        },
-      }));
+      setRunFeedback((prev) => {
+        const current = prev[taskId] || { steps: [] };
+        return {
+          ...prev,
+          [taskId]: {
+            ...current,
+            state: "running",
+            steps: [
+              ...current.steps,
+              {
+                id: "sent",
+                type: "OK",
+                text: "Received by backend. Waiting for phone...",
+                time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+              },
+            ],
+          },
+        };
+      });
     } catch (err) {
       const detail = err?.response?.data?.detail;
       const reason = typeof detail === "object" && detail ? detail.reason : undefined;
@@ -337,13 +465,25 @@ export default function DashboardPage() {
             : typeof detail === "object" && detail?.reason
               ? String(detail.reason)
               : err?.message || "Request failed";
-      setRunFeedback((prev) => ({
-        ...prev,
-        [taskId]: {
-          state: "fail",
-          text: `${labelForDevice(deviceId)}: ${detailStr}`,
-        },
-      }));
+      setRunFeedback((prev) => {
+        const current = prev[taskId] || { steps: [] };
+        return {
+          ...prev,
+          [taskId]: {
+            ...current,
+            state: "fail",
+            steps: [
+              ...current.steps,
+              {
+                id: "err-" + Date.now(),
+                type: "FAIL",
+                text: detailStr,
+                time: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+              },
+            ],
+          },
+        };
+      });
     }
   }
 
@@ -373,6 +513,10 @@ export default function DashboardPage() {
         <header className={styles.header}>
           <div className={styles.titleBlock}>
             <h1 className={styles.title}>Spotify Remote</h1>
+            <nav className={styles.navLinks} style={{ display: "flex", gap: "20px", marginTop: "10px" }}>
+              <Link to="/dashboard" style={{ color: "#1DB954", textDecoration: "none", fontSize: "0.9rem", fontWeight: "600" }}>Dashboard</Link>
+              <Link to="/sessions" style={{ color: "#aaa", textDecoration: "none", fontSize: "0.9rem" }}>Sessions</Link>
+            </nav>
             <div className={styles.liveRow} role="status">
               <span className={styles.liveDot} data-state={connectionStatus} aria-hidden />
               <span>{liveLabel}</span>
@@ -435,6 +579,12 @@ export default function DashboardPage() {
                       </div>
                       <div className={styles.taskBody}>
                         <div className={styles.taskTitle}>{t.task_name}</div>
+                        <div className={styles.taskMeta}>
+                          <span className={styles.actionBadge}>{t.action_type}</span>
+                          <span className={styles.taskTime}>
+                            {new Date(t.created_at).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}
+                          </span>
+                        </div>
                         <div className={styles.taskSub}>{subtitleForAction(t.action_type)}</div>
                       </div>
                       <div className={styles.taskActions}>
@@ -442,33 +592,22 @@ export default function DashboardPage() {
                           <button
                             type="button"
                             className={styles.runBtn}
-                            disabled={selectedDevices.length !== 1}
+                            disabled={selectedDevices.length !== 1 || fb?.state === "running" || fb?.state === "sending"}
                             onClick={() => handleRunNow(t.id)}
                           >
-                            Run now
+                            {fb?.state === "running" || fb?.state === "sending" ? "Running..." : "Run now"}
                           </button>
                           <button
                             type="button"
                             className={styles.deleteBtn}
+                            disabled={fb?.state === "running" || fb?.state === "sending"}
                             onClick={() => handleDeleteTask(t.id)}
                             title="Delete task"
                           >
                             <IconTrash />
                           </button>
                         </div>
-                        {fb ? (
-                          <p
-                            className={
-                              fb.state === "fail"
-                                ? styles.feedbackFail
-                                : fb.state === "ok"
-                                  ? styles.feedbackOk
-                                  : styles.feedbackMuted
-                            }
-                          >
-                            {fb.text}
-                          </p>
-                        ) : null}
+                        <TaskTimeline feedback={fb} />
                       </div>
                     </article>
                   );
@@ -493,38 +632,155 @@ export default function DashboardPage() {
             <div className={styles.newTask}>
               <h3 className={styles.newTaskTitle}>New task</h3>
               <form onSubmit={handleCreateTask}>
-                <div className={styles.floatWrap}>
-                  <input
-                    id="task-name"
-                    className={styles.floatInput}
-                    placeholder=" "
-                    value={taskName}
-                    onChange={(e) => setTaskName(e.target.value)}
-                    autoComplete="off"
-                  />
-                  <label className={styles.floatLabel} htmlFor="task-name">
-                    Task name
-                  </label>
+
+                {/* Row 1: Task Name + Action Type */}
+                <div className={styles.formGrid}>
+                  <div className={styles.floatWrap}>
+                    <input
+                      id="task-name"
+                      className={`${styles.floatInput}${formErrors.taskName ? " " + styles.inputError : ""}`}
+                      placeholder=" "
+                      value={taskName}
+                      onChange={(e) => setTaskName(e.target.value)}
+                      autoComplete="off"
+                    />
+                    <label className={styles.floatLabel} htmlFor="task-name">Task name</label>
+                    {formErrors.taskName && <span className={styles.fieldError}>{formErrors.taskName}</span>}
+                  </div>
+                  <div className={styles.selectWrap}>
+                    <label className={styles.selectLabel} htmlFor="task-action">Action type</label>
+                    <select
+                      id="task-action"
+                      className={styles.selectNative}
+                      value={actionType}
+                      onChange={(e) => { setActionType(e.target.value); setFormErrors({}); }}
+                    >
+                      <option value="LIKE_CURRENT_TRACK">Like Current Track</option>
+                      <option value="SEARCH_AND_PLAY">Search and Play</option>
+                      <option value="OPEN_SEARCH">Open Search Page</option>
+                      <option value="FOLLOW_ARTIST">Follow Artist</option>
+                      <option value="FOLLOW_PLAYLIST">Follow Playlist</option>
+                      <option value="SAVE_TO_LIBRARY">Save to Library</option>
+                      <option value="SKIP_TRACK">Skip Track</option>
+                      <option value="ADD_TO_PLAYLIST">Add to Playlist</option>
+                      <option value="CREATE_PLAYLIST">Create Playlist</option>
+                      <option value="PLAY_FROM_ARTIST">Play from Artist</option>
+                      <option value="PLAY_FROM_ALBUM">Play from Album</option>
+                      <option value="PLAY_FROM_PLAYLIST">Play from Playlist</option>
+                    </select>
+                    <span className={styles.selectArrow} aria-hidden />
+                  </div>
                 </div>
-                <div className={styles.selectWrap}>
-                  <label className={styles.selectLabel} htmlFor="task-action">
-                    Action
-                  </label>
-                  <select
-                    id="task-action"
-                    className={styles.selectNative}
-                    value={actionType}
-                    onChange={(e) => setActionType(e.target.value)}
-                  >
-                    <option value="spotify_like">Like current song (Spotify)</option>
-                    <option value="LIKE_CURRENT_SONG">LIKE_CURRENT_SONG (raw)</option>
-                  </select>
-                  <span className={styles.selectArrow} aria-hidden />
+
+                {/* Row 2: Search Query (conditional) + Play Duration */}
+                <div className={styles.formGrid}>
+                  {NEEDS_QUERY.has(actionType) ? (
+                    <>
+                      <div className={styles.floatWrap}>
+                        <input
+                          id="search-query"
+                          className={`${styles.floatInput}${formErrors.searchQuery ? " " + styles.inputError : ""}`}
+                          placeholder=" "
+                          value={searchQuery}
+                          onChange={(e) => setSearchQuery(e.target.value)}
+                          autoComplete="off"
+                        />
+                        <label className={styles.floatLabel} htmlFor="search-query">Search query</label>
+                        {formErrors.searchQuery && <span className={styles.fieldError}>{formErrors.searchQuery}</span>}
+                      </div>
+                      <div className={styles.filterGroup}>
+                        <label className={styles.filterLabel}>Search Filter</label>
+                        <div className={styles.filterChips}>
+                          {["SONG", "PLAYLIST", "ARTIST"].map((f) => (
+                            <button
+                              key={f}
+                              type="button"
+                              className={`${styles.filterChip}${searchFilter === f ? " " + styles.activeChip : ""}`}
+                              onClick={() => setSearchFilter(f)}
+                            >
+                              {f.charAt(0) + f.slice(1).toLowerCase()}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </>
+                  ) : <div />}
+                  <div className={styles.floatWrap}>
+                    <input
+                      id="play-duration"
+                      type="number"
+                      min="1"
+                      className={styles.floatInput}
+                      placeholder=" "
+                      value={playDuration}
+                      onChange={(e) => setPlayDuration(e.target.value)}
+                    />
+                    <label className={styles.floatLabel} htmlFor="play-duration">Play duration (sec)</label>
+                  </div>
                 </div>
-                <button
-                  type="submit"
-                  className={styles.saveBtn}
-                >
+
+                {/* Row 3: Skip Probability + Daily Limit */}
+                <div className={styles.formGrid}>
+                  <div className={styles.floatWrap}>
+                    <input
+                      id="skip-prob"
+                      type="number"
+                      min="0" max="1" step="0.01"
+                      className={`${styles.floatInput}${formErrors.skipProbability ? " " + styles.inputError : ""}`}
+                      placeholder=" "
+                      value={skipProbability}
+                      onChange={(e) => setSkipProbability(e.target.value)}
+                    />
+                    <label className={styles.floatLabel} htmlFor="skip-prob">Skip probability (0–1)</label>
+                    {formErrors.skipProbability && <span className={styles.fieldError}>{formErrors.skipProbability}</span>}
+                  </div>
+                  <div className={styles.floatWrap}>
+                    <input
+                      id="daily-limit"
+                      type="number"
+                      min="1"
+                      className={styles.floatInput}
+                      placeholder=" "
+                      value={dailyLimit}
+                      onChange={(e) => setDailyLimit(e.target.value)}
+                    />
+                    <label className={styles.floatLabel} htmlFor="daily-limit">Daily limit (songs)</label>
+                  </div>
+                </div>
+
+                {/* Row 4: Hourly Limit + Play Mode (conditional) */}
+                <div className={styles.formGrid}>
+                  <div className={styles.floatWrap}>
+                    <input
+                      id="hourly-limit"
+                      type="number"
+                      min="1"
+                      className={styles.floatInput}
+                      placeholder=" "
+                      value={hourlyLimit}
+                      onChange={(e) => setHourlyLimit(e.target.value)}
+                    />
+                    <label className={styles.floatLabel} htmlFor="hourly-limit">Hourly limit (songs)</label>
+                  </div>
+                  {NEEDS_PLAY_MODE.has(actionType) ? (
+                    <div className={styles.selectWrap}>
+                      <label className={styles.selectLabel} htmlFor="play-mode">Play mode</label>
+                      <select
+                        id="play-mode"
+                        className={styles.selectNative}
+                        value={playMode}
+                        onChange={(e) => setPlayMode(e.target.value)}
+                      >
+                        <option value="CATALOG">Artist Catalog (Shuffle)</option>
+                        <option value="THIS_IS">"This Is" Playlist</option>
+                        <option value="RADIO">Artist Radio</option>
+                      </select>
+                      <span className={styles.selectArrow} aria-hidden />
+                    </div>
+                  ) : <div />}
+                </div>
+
+                <button type="submit" className={styles.saveBtn}>
                   Save task
                 </button>
               </form>
