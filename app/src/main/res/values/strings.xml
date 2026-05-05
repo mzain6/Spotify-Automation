@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">automating_spotify</string>
+    <string name="accessibility_service_label">SpotifyAutomation Service</string>
+    <string name="accessibility_service_description">Automates Spotify interactions using accessibility events.</string>
+</resources>
