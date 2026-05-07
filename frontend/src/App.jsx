@@ -4,7 +4,6 @@ import { getToken } from "./api/auth";
 import DashboardPage from "./pages/DashboardPage";
 import LoginPage from "./pages/LoginPage";
 import RegisterPage from "./pages/RegisterPage";
-import SessionsPage from "./pages/SessionsPage";
 
 function ProtectedRoute({ children }) {
   if (!getToken()) {
@@ -27,14 +26,6 @@ export default function App() {
         element={
           <ProtectedRoute>
             <DashboardPage />
-          </ProtectedRoute>
-        }
-      />
-      <Route
-        path="/sessions"
-        element={
-          <ProtectedRoute>
-            <SessionsPage />
           </ProtectedRoute>
         }
       />

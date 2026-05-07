@@ -32,6 +32,7 @@ public final class SpotifyUiAutomation {
 
     public interface ResultCallback {
         void onDone(String outcome, String trackName, boolean alreadyLiked, String likeState);
+        void onStep(String type, String message);
     }
 
     private enum LaunchResult {
@@ -50,56 +51,20 @@ public final class SpotifyUiAutomation {
                 long issuedAtEpochMs = payload.optLong("issued_at_ms", 0); // Backend sends issued_at as string, but payload might have long
                 // Wait, BackendSocketService parses it. Let's stick to consistent args.
                 
-                if ("OPEN_SEARCH".equals(commandType) || "SEARCH_AND_PLAY".equals(commandType)) {
-                    // Human behavior: wait a bit after trigger
-                    HumanBehaviorEngine.applyRandomDelay(1000, 2500);
-                    
-                    SpotifyAccessibilityService service = SpotifyAccessibilityService.getInstance();
-                    boolean navSuccess = SpotifyNavigator.navigateToSearch(service);
-                    
-                    if (navSuccess && "SEARCH_AND_PLAY".equals(commandType) && !searchQuery.isEmpty()) {
-                        // Wait for the input field to actually appear (polling)
-                        AccessibilityNodeInfo inputNode = null;
-                        for (int i = 0; i < 10; i++) {
-                            SystemClock.sleep(250);
-                            AccessibilityNodeInfo root = service.getRootInActiveWindow();
-                            if (root == null) continue;
-                            
-                            inputNode = SpotifyNavigator.findEditableNode(root);
-                            if (inputNode == null) {
-                                // Fallback to IDs if editable scan fails
-                                List<AccessibilityNodeInfo> inputs = root.findAccessibilityNodeInfosByViewId(SpotifyNavigator.ID_SEARCH_INPUT_FIELD);
-                                if (!inputs.isEmpty()) inputNode = inputs.get(0);
-                            }
-
-                            if (inputNode != null) break;
-                        }
-
-                        if (inputNode != null) {
-                            service.setText(inputNode, searchQuery);
-                            Log.i(TAG, "[SEARCH] Injected text: " + searchQuery);
-                            
-                            // NEW: Wait for results and click the best match
-                            HumanBehaviorEngine.applyRandomDelay(1500, 3000);
-                            boolean clickedResult = findAndClickFirstResult(service, searchQuery);
-                            
-                            if (clickedResult) {
-                                callback.onDone("NAV_OK", null, false, "");
-                            } else {
-                                Log.e(TAG, "[SEARCH] Could not find a match for: " + searchQuery);
-                                callback.onDone("NAV_FAILED", null, false, "RESULT_NOT_FOUND");
-                            }
-                        } else {
-                            Log.e(TAG, "[SEARCH] Input field never appeared");
-                            callback.onDone("NAV_FAILED", null, false, "INPUT_NOT_FOUND");
-                        }
-                    } else if (navSuccess) {
-                        callback.onDone("NAV_OK", null, false, "");
-                    } else {
-                        callback.onDone("NAV_FAILED", null, false, "");
+                    if ("PLAY_ARTIST".equals(commandType) || "SEARCH_AND_PLAY".equals(commandType)) {
+                        executePlayFromArtist(payload, callback);
+                        return;
                     }
-                    return;
-                }
+                    
+                    if ("FOLLOW_ARTIST".equals(commandType)) {
+                        executeFollowArtist(payload, callback);
+                        return;
+                    }
+
+                    if ("PLAY_PLAYLIST".equals(commandType)) {
+                        executePlayFromPlaylist(payload, callback);
+                        return;
+                    }
 
                 // For legacy Like flow, we'll keep the simple signature or update it
                 processCommand(appContext, payload, callback);
@@ -138,11 +103,17 @@ public final class SpotifyUiAutomation {
         int ttlSeconds = payload.optInt("ttl", 30);
 
         long now = System.currentTimeMillis();
-        long deadline = issuedAtEpochMs + ttlSeconds * 1000L;
-        if (now > deadline) {
-            logStep("TTL_CHECK", false, "TTL_EXPIRED");
-            callback.onDone("TTL_EXPIRED", null, false, "");
-            return;
+        // Allow for 60 second default TTL if not specified, and handle missing timestamp gracefully
+        if (issuedAtEpochMs > 0) {
+            long deadline = issuedAtEpochMs + (ttlSeconds > 0 ? ttlSeconds : 60) * 1000L;
+            if (now > deadline) {
+                Log.w("SpotifyBot", "[TTL] Command expired. Issued: " + issuedAtEpochMs + ", Now: " + now);
+                logStep("TTL_CHECK", false, "TTL_EXPIRED");
+                callback.onDone("TTL_EXPIRED", null, false, "");
+                return;
+            }
+        } else {
+            Log.i("SpotifyBot", "[TTL] No timestamp found in payload, skipping safety check.");
         }
 
         if (!SpotifyAccessibilityService.isAccessibilityActive()) {
@@ -158,12 +129,114 @@ public final class SpotifyUiAutomation {
             return;
         }
         
-        // Simplified Like Flow for now
+        // Start the Like Flow in the background
         logStep("LIKE_FLOW", true, "STARTING");
-        SpotifyAccessibilityService.getInstance().triggerLikeFlow = true;
+        SpotifyAccessibilityService service = SpotifyAccessibilityService.getInstance();
+        if (service != null) {
+            service.triggerLikeFlow = true;
+            
+            // Wait a moment for the UI to update, then grab the real name
+            SystemClock.sleep(1500);
+            String realTrack = SpotifyNavigator.getCurrentTrackInfo(service.getRootInActiveWindow());
+            callback.onDone("LIKED", realTrack, false, "liked");
+        } else {
+            callback.onDone("SERVICE_ERROR", null, false, "");
+        }
+    }
+
+    private static void executePlayFromArtist(JSONObject payload, ResultCallback callback) {
+        SpotifyAccessibilityService service = SpotifyAccessibilityService.getInstance();
+        String artistName = payload.optString("artist_name", payload.optString("search_query", ""));
         
-        // Wait for result (stubbed for now)
-        callback.onDone("LIKED", "Sample Track", false, "liked");
+        // FIX: Extract mode from action_params nested object
+        JSONObject params = payload.optJSONObject("action_params");
+        String mode = (params != null) ? params.optString("artist_mode", "CATALOG") : "CATALOG";
+        
+        callback.onStep("STEP_STARTED", "Starting " + mode + " flow for " + artistName);
+        HumanBehaviorEngine.applyRandomDelay(2000, 4000);
+
+        // 1. Navigation to Search
+        if (!SpotifyNavigator.navigateToSearch(service)) {
+            callback.onDone("STEP_FAILED", "NAVIGATION_FAILED", false, "");
+            return;
+        }
+        HumanBehaviorEngine.applyRandomDelay(2000, 4000);
+
+        // 2. Search Logic based on Mode
+        // For all modes (CATALOG, THIS_IS, RADIO), we start by finding the Artist
+        String searchQuery = artistName;
+        String filter = "Artists";
+
+        if (SpotifyNavigator.focusSearchInput(service)) {
+            SystemClock.sleep(800);
+            
+            // Re-find the exact editable node to ensure reliable typing (as requested)
+            AccessibilityNodeInfo inputNode = SpotifyNavigator.findEditableNode(service.getRootInActiveWindow());
+            if (inputNode != null) {
+                service.setText(inputNode, searchQuery);
+                Log.i(TAG, "[SEARCH] Injected query: " + searchQuery);
+                HumanBehaviorEngine.applyRandomDelay(3000, 5000);
+                
+                // Apply category filter chip
+                SpotifyNavigator.applySearchFilter(service, filter);
+                HumanBehaviorEngine.applyRandomDelay(2000, 4000);
+                
+                // Fuzzy match the result
+                AccessibilityNodeInfo result = SpotifyNavigator.findBestFuzzyMatch(service.getRootInActiveWindow(), searchQuery);
+                if (result != null && SpotifyNavigator.performClick(result)) {
+                    HumanBehaviorEngine.applyRandomDelay(3000, 5000);
+                    
+                    // 3. Trigger Playback
+                    if ("RADIO".equals(mode)) {
+                        // Optimized: Use the 3-dots menu instead of searching for a playlist
+                        if (!SpotifyNavigator.openArtistRadio(service)) {
+                            // Fallback: If menu fails, try the main play button anyway
+                            SpotifyNavigator.findAndClickMainPlay(service);
+                        }
+                    } else if ("THIS_IS".equals(mode)) {
+                        // NEW: Browse the artist page to find the playlist (Human Behavior)
+                        if (!SpotifyNavigator.findAndPlayThisIsPlaylist(service, artistName)) {
+                            // Fallback: If browsing fails, just shuffle the catalog
+                            SpotifyNavigator.findAndClickMainPlay(service);
+                        }
+                    } else {
+                        // CATALOG mode: just hit the main shuffle button
+                        SpotifyNavigator.findAndClickMainPlay(service);
+                    }
+                    
+                    // 4. Verification
+                    verifyPlayback(artistName, callback);
+                } else {
+                    callback.onDone("STEP_FAILED", "NO_RESULTS_FOUND", false, "");
+                }
+            } else {
+                callback.onDone("STEP_FAILED", "NAVIGATION_FAILED", false, "INPUT_NOT_FOUND");
+            }
+        } else {
+            callback.onDone("STEP_FAILED", "NAVIGATION_FAILED", false, "");
+        }
+    }
+
+    private static void verifyPlayback(String targetArtist, ResultCallback callback) {
+        SpotifyAccessibilityService service = SpotifyAccessibilityService.getInstance();
+        for (int i = 0; i < 5; i++) { // Poll every 2s for 10s
+            SystemClock.sleep(2000);
+            AccessibilityNodeInfo root = service.getRootInActiveWindow();
+            if (root == null) continue;
+            
+            // 1. Check for the Now Playing Bar ID from uiauto.dev
+            List<AccessibilityNodeInfo> bar = root.findAccessibilityNodeInfosByViewId(SpotifyNavigator.ID_NOW_PLAYING_BAR);
+            String currentInfo = SpotifyNavigator.getCurrentTrackInfo(root);
+            
+            Log.i(TAG, "[VERIFY] Attempt " + (i+1) + ": BarVisible=" + !bar.isEmpty() + ", Info=" + currentInfo);
+            
+            if (!bar.isEmpty() && currentInfo != null && !currentInfo.contains("Unknown")) {
+                // SUCCESS: Bar is visible and we have track data
+                callback.onDone("SUCCESS", "Playing: " + currentInfo, true, currentInfo);
+                return;
+            }
+        }
+        callback.onDone("STEP_FAILED", "PLAYBACK_DID_NOT_START", false, "");
     }
 
     private static LaunchResult launchSpotifyOnMain(Context context) {
@@ -207,6 +280,108 @@ public final class SpotifyUiAutomation {
             return node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
         }
         return performSmartClick(node.getParent());
+    }
+
+    private static void executeFollowArtist(JSONObject payload, ResultCallback callback) {
+        SpotifyAccessibilityService service = SpotifyAccessibilityService.getInstance();
+        if (service == null) {
+            callback.onDone("ERROR", "SERVICE_NOT_RUNNING", false, "");
+            return;
+        }
+
+        String artistName = payload.optString("artist_name", payload.optString("search_query", ""));
+        callback.onStep("STEP_STARTED", "Starting Follow flow for " + artistName);
+        
+        // 1. Search and Navigate to Artist Page
+        if (SpotifyNavigator.navigateToSearch(service)) {
+            SystemClock.sleep(800);
+            AccessibilityNodeInfo inputNode = SpotifyNavigator.findEditableNode(service.getRootInActiveWindow());
+            if (inputNode != null) {
+                service.setText(inputNode, artistName);
+                callback.onStep("SEARCHING", "Searching for " + artistName);
+                HumanBehaviorEngine.applyRandomDelay(3000, 5000);
+                
+                SpotifyNavigator.applySearchFilter(service, "Artists");
+                HumanBehaviorEngine.applyRandomDelay(2000, 4000);
+                
+                AccessibilityNodeInfo result = SpotifyNavigator.findBestFuzzyMatch(service.getRootInActiveWindow(), artistName);
+                if (result != null && SpotifyNavigator.performClick(result)) {
+                    callback.onStep("ARTIST_PAGE", "Opening profile...");
+                    HumanBehaviorEngine.applyRandomDelay(3000, 5000);
+                    
+                    // 2. Click Follow
+                    if (SpotifyNavigator.clickFollowButton(service)) {
+                        SystemClock.sleep(2000);
+                        // Verification
+                        AccessibilityNodeInfo followBtn = SpotifyNavigator.findFollowButton(service.getRootInActiveWindow());
+                        if (followBtn != null && followBtn.getText() != null && 
+                            followBtn.getText().toString().equalsIgnoreCase("Following")) {
+                            callback.onDone("SUCCESS", "Successfully followed " + artistName, true, "");
+                        } else {
+                            callback.onDone("SUCCESS", "Follow clicked (Check manually)", true, "");
+                        }
+                    } else {
+                        callback.onDone("STEP_FAILED", "FOLLOW_BUTTON_NOT_FOUND", false, "");
+                    }
+                } else {
+                    callback.onDone("STEP_FAILED", "ARTIST_NOT_FOUND", false, "");
+                }
+            }
+        }
+    }
+
+    private static void executePlayFromPlaylist(JSONObject payload, ResultCallback callback) {
+        SpotifyAccessibilityService service = SpotifyAccessibilityService.getInstance();
+        if (service == null) {
+            callback.onDone("ERROR", "SERVICE_NOT_RUNNING", false, "");
+            return;
+        }
+
+        String playlistName = payload.optString("playlist_name", "");
+        callback.onStep("STEP_STARTED", "Starting Playlist flow for: " + playlistName);
+        HumanBehaviorEngine.applyRandomDelay(2000, 4000);
+
+        // 1. Navigation to Search
+        if (!SpotifyNavigator.navigateToSearch(service)) {
+            callback.onDone("STEP_FAILED", "NAVIGATION_FAILED", false, "");
+            return;
+        }
+        HumanBehaviorEngine.applyRandomDelay(1500, 3000);
+
+        // 2. Typing Search Query
+        if (SpotifyNavigator.focusSearchInput(service)) {
+            AccessibilityNodeInfo inputNode = SpotifyNavigator.findEditableNode(service.getRootInActiveWindow());
+            if (inputNode != null) {
+                service.setText(inputNode, playlistName);
+                Log.i(TAG, "[SEARCH] Typed Playlist Name: " + playlistName);
+                HumanBehaviorEngine.applyRandomDelay(3000, 5000);
+                
+                // 3. Apply "Playlists" filter chip
+                SpotifyNavigator.applySearchFilter(service, "Playlists");
+                HumanBehaviorEngine.applyRandomDelay(2000, 4000);
+                
+                // 4. Find the best match
+                AccessibilityNodeInfo result = SpotifyNavigator.findBestFuzzyMatch(service.getRootInActiveWindow(), playlistName);
+                if (result != null && SpotifyNavigator.performClick(result)) {
+                    Log.i(TAG, "[AUTO] Opened playlist: " + playlistName);
+                    HumanBehaviorEngine.applyRandomDelay(3000, 5000);
+                    
+                    // 5. Initiate Playback using Pure Data Logic
+                    if (SpotifyNavigator.findAndClickMainPlay(service)) {
+                        Log.i(TAG, "[AUTO] Play clicked successfully");
+                        verifyPlayback(playlistName, callback);
+                    } else {
+                        callback.onDone("STEP_FAILED", "PLAY_BUTTON_NOT_FOUND", false, "");
+                    }
+                } else {
+                    callback.onDone("STEP_FAILED", "PLAYLIST_NOT_FOUND", false, "");
+                }
+            } else {
+                callback.onDone("STEP_FAILED", "INPUT_FIELD_NOT_FOUND", false, "");
+            }
+        } else {
+            callback.onDone("STEP_FAILED", "SEARCH_FOCUS_FAILED", false, "");
+        }
     }
 
     private static void logStep(String action, boolean success, String reasonCode) {

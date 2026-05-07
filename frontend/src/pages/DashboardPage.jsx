@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Navigate, Route, Routes, Link, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 
 import { clearToken, getToken } from "../api/auth";
 import { createTask, deleteTask, getTasks, sendRunCommand } from "../api/client";
@@ -90,13 +90,6 @@ const NEEDS_QUERY = new Set([
   "FOLLOW_ARTIST",
   "FOLLOW_PLAYLIST",
   "ADD_TO_PLAYLIST",
-  "PLAY_FROM_ARTIST",
-  "PLAY_FROM_ALBUM",
-  "PLAY_FROM_PLAYLIST",
-]);
-
-const NEEDS_PLAY_MODE = new Set([
-  "PLAY_FROM_ARTIST"
 ]);
 
 function subtitleForAction(actionType) {
@@ -149,10 +142,10 @@ export default function DashboardPage() {
   const [skipProbability, setSkipProbability] = useState("0.1");
   const [dailyLimit, setDailyLimit] = useState("");
   const [hourlyLimit, setHourlyLimit] = useState("");
-  const [playMode, setPlayMode] = useState("CATALOG");
-  const [searchFilter, setSearchFilter] = useState("SONG"); // SONG, PLAYLIST, ARTIST
   const [formErrors, setFormErrors] = useState({});
   const [runFeedback, setRunFeedback] = useState({});
+  const [searchType, setSearchType] = useState("SONG"); // SONG, ARTIST, PLAYLIST
+  const [artistMode, setArtistMode] = useState("CATALOG"); // CATALOG, THIS_IS, RADIO
   /** command_id from /send_command -> task id (for WS STEP_* updates). */
   const pendingTaskByCommandRef = useRef(new Map());
   const taskMetaByIdRef = useRef(new Map());
@@ -393,8 +386,8 @@ export default function DashboardPage() {
         search_query: searchQuery.trim(),
         action_params: {
           ...actionParams,
-          play_mode: NEEDS_PLAY_MODE.has(actionType) ? playMode : undefined,
-          search_filter: NEEDS_QUERY.has(actionType) ? searchFilter : undefined
+          search_type: searchType,
+          artist_mode: searchType === "ARTIST" ? artistMode : undefined,
         },
       });
       setTaskName("");
@@ -513,10 +506,6 @@ export default function DashboardPage() {
         <header className={styles.header}>
           <div className={styles.titleBlock}>
             <h1 className={styles.title}>Spotify Remote</h1>
-            <nav className={styles.navLinks} style={{ display: "flex", gap: "20px", marginTop: "10px" }}>
-              <Link to="/dashboard" style={{ color: "#1DB954", textDecoration: "none", fontSize: "0.9rem", fontWeight: "600" }}>Dashboard</Link>
-              <Link to="/sessions" style={{ color: "#aaa", textDecoration: "none", fontSize: "0.9rem" }}>Sessions</Link>
-            </nav>
             <div className={styles.liveRow} role="status">
               <span className={styles.liveDot} data-state={connectionStatus} aria-hidden />
               <span>{liveLabel}</span>
@@ -664,9 +653,6 @@ export default function DashboardPage() {
                       <option value="SKIP_TRACK">Skip Track</option>
                       <option value="ADD_TO_PLAYLIST">Add to Playlist</option>
                       <option value="CREATE_PLAYLIST">Create Playlist</option>
-                      <option value="PLAY_FROM_ARTIST">Play from Artist</option>
-                      <option value="PLAY_FROM_ALBUM">Play from Album</option>
-                      <option value="PLAY_FROM_PLAYLIST">Play from Playlist</option>
                     </select>
                     <span className={styles.selectArrow} aria-hidden />
                   </div>
@@ -675,35 +661,18 @@ export default function DashboardPage() {
                 {/* Row 2: Search Query (conditional) + Play Duration */}
                 <div className={styles.formGrid}>
                   {NEEDS_QUERY.has(actionType) ? (
-                    <>
-                      <div className={styles.floatWrap}>
-                        <input
-                          id="search-query"
-                          className={`${styles.floatInput}${formErrors.searchQuery ? " " + styles.inputError : ""}`}
-                          placeholder=" "
-                          value={searchQuery}
-                          onChange={(e) => setSearchQuery(e.target.value)}
-                          autoComplete="off"
-                        />
-                        <label className={styles.floatLabel} htmlFor="search-query">Search query</label>
-                        {formErrors.searchQuery && <span className={styles.fieldError}>{formErrors.searchQuery}</span>}
-                      </div>
-                      <div className={styles.filterGroup}>
-                        <label className={styles.filterLabel}>Search Filter</label>
-                        <div className={styles.filterChips}>
-                          {["SONG", "PLAYLIST", "ARTIST"].map((f) => (
-                            <button
-                              key={f}
-                              type="button"
-                              className={`${styles.filterChip}${searchFilter === f ? " " + styles.activeChip : ""}`}
-                              onClick={() => setSearchFilter(f)}
-                            >
-                              {f.charAt(0) + f.slice(1).toLowerCase()}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    </>
+                    <div className={styles.floatWrap}>
+                      <input
+                        id="search-query"
+                        className={`${styles.floatInput}${formErrors.searchQuery ? " " + styles.inputError : ""}`}
+                        placeholder=" "
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        autoComplete="off"
+                      />
+                      <label className={styles.floatLabel} htmlFor="search-query">Search query</label>
+                      {formErrors.searchQuery && <span className={styles.fieldError}>{formErrors.searchQuery}</span>}
+                    </div>
                   ) : <div />}
                   <div className={styles.floatWrap}>
                     <input
@@ -718,6 +687,47 @@ export default function DashboardPage() {
                     <label className={styles.floatLabel} htmlFor="play-duration">Play duration (sec)</label>
                   </div>
                 </div>
+
+                {/* Row 2.5: Search Type & Artist Mode (Dynamic) */}
+                {actionType === "SEARCH_AND_PLAY" && (
+                  <div className={styles.dynamicOptions}>
+                    <div className={styles.optionGroup}>
+                      <span className={styles.optionLabel}>Search Type:</span>
+                      <div className={styles.checkboxRow}>
+                        {["SONG", "ARTIST", "PLAYLIST"].map((t) => (
+                          <label key={t} className={styles.checkWrap}>
+                            <input
+                              type="radio"
+                              name="searchType"
+                              checked={searchType === t}
+                              onChange={() => setSearchType(t)}
+                            />
+                            {t.charAt(0) + t.slice(1).toLowerCase()}
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+
+                    {searchType === "ARTIST" && (
+                      <div className={styles.optionGroup}>
+                        <span className={styles.optionLabel}>Artist Mode:</span>
+                        <div className={styles.checkboxRow}>
+                          {["CATALOG", "THIS_IS", "RADIO"].map((m) => (
+                            <label key={m} className={styles.checkWrap}>
+                              <input
+                                type="radio"
+                                name="artistMode"
+                                checked={artistMode === m}
+                                onChange={() => setArtistMode(m)}
+                              />
+                              {m.replace("_", " ")}
+                            </label>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Row 3: Skip Probability + Daily Limit */}
                 <div className={styles.formGrid}>
@@ -748,7 +758,7 @@ export default function DashboardPage() {
                   </div>
                 </div>
 
-                {/* Row 4: Hourly Limit + Play Mode (conditional) */}
+                {/* Row 4: Hourly Limit */}
                 <div className={styles.formGrid}>
                   <div className={styles.floatWrap}>
                     <input
@@ -762,22 +772,7 @@ export default function DashboardPage() {
                     />
                     <label className={styles.floatLabel} htmlFor="hourly-limit">Hourly limit (songs)</label>
                   </div>
-                  {NEEDS_PLAY_MODE.has(actionType) ? (
-                    <div className={styles.selectWrap}>
-                      <label className={styles.selectLabel} htmlFor="play-mode">Play mode</label>
-                      <select
-                        id="play-mode"
-                        className={styles.selectNative}
-                        value={playMode}
-                        onChange={(e) => setPlayMode(e.target.value)}
-                      >
-                        <option value="CATALOG">Artist Catalog (Shuffle)</option>
-                        <option value="THIS_IS">"This Is" Playlist</option>
-                        <option value="RADIO">Artist Radio</option>
-                      </select>
-                      <span className={styles.selectArrow} aria-hidden />
-                    </div>
-                  ) : <div />}
+                  <div />
                 </div>
 
                 <button type="submit" className={styles.saveBtn}>

@@ -210,6 +210,7 @@ async def build_device_registry() -> list[dict]:
         label = await _label_for_apk_instance(apk_instance_id, ws_device_id)
         registry.append({"device_id": ws_device_id, "label": label, "status": "online"})
 
+    print(f"[DEBUG] Building registry. connected_apks keys: {list(connected_apks.keys())}")
     return registry
 
 
@@ -604,7 +605,12 @@ app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://localhost:5174",
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:5174",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -806,6 +812,14 @@ async def send_command(body: SendCommandRequest, _user: dict = Depends(get_curre
     command_id = str(uuid.uuid4())
     run_id = str(uuid.uuid4())
     command_type = _action_type_to_command_type(task.get("action_type", ""))
+    
+    # DYNAMIC TRANSLATION: If it's a search task, refine the command based on search_type
+    if task.get("action_type") == "SEARCH_AND_PLAY":
+        params = task.get("action_params") or {}
+        if params.get("search_type") == "PLAYLIST":
+            command_type = "PLAY_PLAYLIST"
+        else:
+            command_type = "PLAY_ARTIST"
     ttl_ms = _command_ttl_ms()
     ttl_sec = max(1, ttl_ms // 1000)
     issued_at = datetime.now(timezone.utc).isoformat()
@@ -1022,6 +1036,7 @@ async def device_socket(websocket: WebSocket, device_id: str):
     apk_instance_to_device[apk_instance_id] = resolved_device_id
     device_to_apk_instance[resolved_device_id] = apk_instance_id
     websocket_bindings[websocket] = (apk_instance_id, resolved_device_id)
+    print(f"[DEBUG] Device bound: resolved_device_id={resolved_device_id}, apk_instance_id={apk_instance_id}")
     await upsert_device_binding(
         apk_instance_id,
         _normalize_field(hello.get("android_id")),

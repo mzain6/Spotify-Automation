@@ -282,33 +282,51 @@ public class BackendSocketService extends Service {
             return;
         }
 
-        SpotifyUiAutomation.runLikeDispatch(getApplicationContext(), payload, (outcome, trackName, alreadyLiked, likeState) -> {
-            try {
-                if (webSocket != null) {
-                    if ("LIKED".equals(outcome)) {
-                        JSONObject ok = new JSONObject()
-                                .put("type", "STEP_OK")
-                                .put("command_id", commandId)
-                                .put("track_name", trackName != null ? trackName : "")
-                                .put("already_liked", alreadyLiked)
-                                .put("like_state", likeState != null ? likeState : "");
-                        webSocket.send(ok.toString());
-                    } else if ("NAV_OK".equals(outcome)) {
-                        JSONObject ok = new JSONObject()
-                                .put("type", "STEP_OK")
-                                .put("command_id", commandId)
-                                .put("step_name", "Opened Search Page");
-                        webSocket.send(ok.toString());
-                    } else {
-                        sendStepFailed(webSocket, commandId, outcome);
+        SpotifyUiAutomation.runLikeDispatch(getApplicationContext(), payload, new SpotifyUiAutomation.ResultCallback() {
+            @Override
+            public void onDone(String outcome, String trackName, boolean alreadyLiked, String likeState) {
+                try {
+                    if (webSocket != null) {
+                        if ("LIKED".equals(outcome) || "SUCCESS".equals(outcome)) {
+                            JSONObject ok = new JSONObject()
+                                    .put("type", "STEP_OK")
+                                    .put("command_id", commandId)
+                                    .put("track_name", trackName != null ? trackName : "")
+                                    .put("already_liked", alreadyLiked)
+                                    .put("like_state", likeState != null ? likeState : "");
+                            webSocket.send(ok.toString());
+                        } else if ("NAV_OK".equals(outcome)) {
+                            JSONObject ok = new JSONObject()
+                                    .put("type", "STEP_OK")
+                                    .put("command_id", commandId)
+                                    .put("step_name", "Opened Search Page");
+                            webSocket.send(ok.toString());
+                        } else {
+                            sendStepFailed(webSocket, commandId, outcome);
+                        }
+                        webSocket.send(new JSONObject().put("type", "COMMAND_DONE").put("command_id", commandId).toString());
                     }
-                    webSocket.send(new JSONObject().put("type", "COMMAND_DONE").put("command_id", commandId).toString());
+                } catch (Exception e) {
+                    Log.e(TAG, "[DISPATCH_CALLBACK] error=" + e.getMessage());
+                } finally {
+                    commandQueue.completed();
+                    mainHandler.post(BackendSocketService.this::processNextCommand);
                 }
-            } catch (Exception e) {
-                Log.e(TAG, "[DISPATCH_CALLBACK] error=" + e.getMessage());
-            } finally {
-                commandQueue.completed();
-                mainHandler.post(this::processNextCommand);
+            }
+
+            @Override
+            public void onStep(String type, String message) {
+                try {
+                    if (webSocket != null) {
+                        JSONObject step = new JSONObject()
+                                .put("type", type)
+                                .put("command_id", commandId)
+                                .put("step_name", message);
+                        webSocket.send(step.toString());
+                    }
+                } catch (Exception e) {
+                    Log.e(TAG, "[STEP_CALLBACK] error=" + e.getMessage());
+                }
             }
         });
     }
