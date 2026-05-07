@@ -66,6 +66,11 @@ public final class SpotifyUiAutomation {
                         return;
                     }
 
+                    if ("PLAY_ALBUM".equals(commandType)) {
+                        executePlayFromAlbum(payload, callback);
+                        return;
+                    }
+
                 // For legacy Like flow, we'll keep the simple signature or update it
                 processCommand(appContext, payload, callback);
             } catch (Throwable firstError) {
@@ -148,11 +153,13 @@ public final class SpotifyUiAutomation {
         SpotifyAccessibilityService service = SpotifyAccessibilityService.getInstance();
         String artistName = payload.optString("artist_name", payload.optString("search_query", ""));
         
-        // FIX: Extract mode from action_params nested object
+        // FIX: Extract mode and search type from action_params
         JSONObject params = payload.optJSONObject("action_params");
         String mode = (params != null) ? params.optString("artist_mode", "CATALOG") : "CATALOG";
+        String searchType = (params != null) ? params.optString("search_type", "ARTIST") : "ARTIST";
+        boolean likeSong = (params != null) && params.optBoolean("like_song", false);
         
-        callback.onStep("STEP_STARTED", "Starting " + mode + " flow for " + artistName);
+        callback.onStep("STEP_STARTED", "Starting " + searchType + " flow for " + artistName);
         HumanBehaviorEngine.applyRandomDelay(2000, 4000);
 
         // 1. Navigation to Search
@@ -166,6 +173,12 @@ public final class SpotifyUiAutomation {
         // For all modes (CATALOG, THIS_IS, RADIO), we start by finding the Artist
         String searchQuery = artistName;
         String filter = "Artists";
+        String matchType = "Artist";
+
+        if ("SONG".equals(searchType)) {
+            filter = "Songs";
+            matchType = "Song";
+        }
 
         if (SpotifyNavigator.focusSearchInput(service)) {
             SystemClock.sleep(800);
@@ -173,18 +186,33 @@ public final class SpotifyUiAutomation {
             // Re-find the exact editable node to ensure reliable typing (as requested)
             AccessibilityNodeInfo inputNode = SpotifyNavigator.findEditableNode(service.getRootInActiveWindow());
             if (inputNode != null) {
+                // Clear existing text first
+                service.setText(inputNode, ""); 
+                SystemClock.sleep(500);
+                
                 service.setText(inputNode, searchQuery);
                 Log.i(TAG, "[SEARCH] Injected query: " + searchQuery);
-                HumanBehaviorEngine.applyRandomDelay(3000, 5000);
+                HumanBehaviorEngine.applyRandomDelay(2000, 3000); // Wait for suggestions to appear
                 
-                // Apply category filter chip
+                // NEW: Ensure we hit 'Search' on keyboard if needed or wait for results
+                SystemClock.sleep(1000); 
+                
+                // Apply category filter chip (This forces exit from 'Recent Searches')
                 SpotifyNavigator.applySearchFilter(service, filter);
                 HumanBehaviorEngine.applyRandomDelay(2000, 4000);
                 
-                // Fuzzy match the result
-                AccessibilityNodeInfo result = SpotifyNavigator.findBestFuzzyMatch(service.getRootInActiveWindow(), searchQuery);
+                // 3. Scroll and Fuzzy match the result
+                AccessibilityNodeInfo result = SpotifyNavigator.scrollAndFuzzyMatch(service, searchQuery, matchType);
                 if (result != null && SpotifyNavigator.performClick(result)) {
                     HumanBehaviorEngine.applyRandomDelay(3000, 5000);
+                    
+                    // NEW: Integrated Follow Logic
+                    boolean followArtist = payload.optJSONObject("action_params").optBoolean("follow_artist", false);
+                    if (followArtist) {
+                        callback.onStep("FOLLOWING", "Following artist...");
+                        SpotifyNavigator.clickFollowButton(service);
+                        SystemClock.sleep(1500); 
+                    }
                     
                     // 3. Trigger Playback
                     if ("RADIO".equals(mode)) {
@@ -204,8 +232,13 @@ public final class SpotifyUiAutomation {
                         SpotifyNavigator.findAndClickMainPlay(service);
                     }
                     
-                    // 4. Verification
+                    // 4. Verification & Like
                     verifyPlayback(artistName, callback);
+                    
+                    if (likeSong) {
+                        Log.i(TAG, "[AUTO] Triggering automatic Like for current song...");
+                        service.triggerLikeFlow = true;
+                    }
                 } else {
                     callback.onDone("STEP_FAILED", "NO_RESULTS_FOUND", false, "");
                 }
@@ -297,14 +330,16 @@ public final class SpotifyUiAutomation {
             SystemClock.sleep(800);
             AccessibilityNodeInfo inputNode = SpotifyNavigator.findEditableNode(service.getRootInActiveWindow());
             if (inputNode != null) {
+                service.setText(inputNode, ""); 
+                SystemClock.sleep(500);
                 service.setText(inputNode, artistName);
                 callback.onStep("SEARCHING", "Searching for " + artistName);
-                HumanBehaviorEngine.applyRandomDelay(3000, 5000);
+                SystemClock.sleep(2000); // Wait for results to refresh
                 
                 SpotifyNavigator.applySearchFilter(service, "Artists");
                 HumanBehaviorEngine.applyRandomDelay(2000, 4000);
                 
-                AccessibilityNodeInfo result = SpotifyNavigator.findBestFuzzyMatch(service.getRootInActiveWindow(), artistName);
+                AccessibilityNodeInfo result = SpotifyNavigator.scrollAndFuzzyMatch(service, artistName, "Artist");
                 if (result != null && SpotifyNavigator.performClick(result)) {
                     callback.onStep("ARTIST_PAGE", "Opening profile...");
                     HumanBehaviorEngine.applyRandomDelay(3000, 5000);
@@ -337,7 +372,7 @@ public final class SpotifyUiAutomation {
             return;
         }
 
-        String playlistName = payload.optString("playlist_name", "");
+        String playlistName = payload.optString("playlist_name", payload.optString("search_query", ""));
         callback.onStep("STEP_STARTED", "Starting Playlist flow for: " + playlistName);
         HumanBehaviorEngine.applyRandomDelay(2000, 4000);
 
@@ -352,16 +387,23 @@ public final class SpotifyUiAutomation {
         if (SpotifyNavigator.focusSearchInput(service)) {
             AccessibilityNodeInfo inputNode = SpotifyNavigator.findEditableNode(service.getRootInActiveWindow());
             if (inputNode != null) {
-                service.setText(inputNode, playlistName);
-                Log.i(TAG, "[SEARCH] Typed Playlist Name: " + playlistName);
-                HumanBehaviorEngine.applyRandomDelay(3000, 5000);
+                service.setText(inputNode, ""); 
+                SystemClock.sleep(500);
+                // Optimization: Append "Playlist" to force the correct category in results
+                String searchQuery = playlistName;
+                if (!searchQuery.toLowerCase().contains("playlist")) {
+                    searchQuery = searchQuery + " Playlist";
+                }
+                service.setText(inputNode, searchQuery);
+                Log.i(TAG, "[SEARCH] Optimized Playlist Query: " + searchQuery);
+                SystemClock.sleep(2000); // Wait for results to refresh
                 
                 // 3. Apply "Playlists" filter chip
                 SpotifyNavigator.applySearchFilter(service, "Playlists");
                 HumanBehaviorEngine.applyRandomDelay(2000, 4000);
                 
-                // 4. Find the best match
-                AccessibilityNodeInfo result = SpotifyNavigator.findBestFuzzyMatch(service.getRootInActiveWindow(), playlistName);
+                // 4. Scroll and Find the best match
+                AccessibilityNodeInfo result = SpotifyNavigator.scrollAndFuzzyMatch(service, playlistName, "Playlist");
                 if (result != null && SpotifyNavigator.performClick(result)) {
                     Log.i(TAG, "[AUTO] Opened playlist: " + playlistName);
                     HumanBehaviorEngine.applyRandomDelay(3000, 5000);
@@ -375,6 +417,67 @@ public final class SpotifyUiAutomation {
                     }
                 } else {
                     callback.onDone("STEP_FAILED", "PLAYLIST_NOT_FOUND", false, "");
+                }
+            } else {
+                callback.onDone("STEP_FAILED", "INPUT_FIELD_NOT_FOUND", false, "");
+            }
+        } else {
+            callback.onDone("STEP_FAILED", "SEARCH_FOCUS_FAILED", false, "");
+        }
+    }
+
+    private static void executePlayFromAlbum(JSONObject payload, ResultCallback callback) {
+        SpotifyAccessibilityService service = SpotifyAccessibilityService.getInstance();
+        if (service == null) {
+            callback.onDone("ERROR", "SERVICE_NOT_RUNNING", false, "");
+            return;
+        }
+
+        String albumName = payload.optString("album_name", payload.optString("search_query", ""));
+        callback.onStep("STEP_STARTED", "Starting Album flow for: " + albumName);
+        HumanBehaviorEngine.applyRandomDelay(2000, 4000);
+
+        // 1. Navigation to Search
+        if (!SpotifyNavigator.navigateToSearch(service)) {
+            callback.onDone("STEP_FAILED", "NAVIGATION_FAILED", false, "");
+            return;
+        }
+        HumanBehaviorEngine.applyRandomDelay(1500, 3000);
+
+        // 2. Typing Search Query
+        if (SpotifyNavigator.focusSearchInput(service)) {
+            AccessibilityNodeInfo inputNode = SpotifyNavigator.findEditableNode(service.getRootInActiveWindow());
+            if (inputNode != null) {
+                service.setText(inputNode, ""); 
+                SystemClock.sleep(500);
+                // Optimization: Append "Album" to force the correct category in results
+                String searchQuery = albumName;
+                if (!searchQuery.toLowerCase().contains("album")) {
+                    searchQuery = searchQuery + " Album";
+                }
+                service.setText(inputNode, searchQuery);
+                Log.i(TAG, "[SEARCH] Optimized Album Query: " + searchQuery);
+                SystemClock.sleep(2000); // Wait for results to refresh
+                
+                // 3. Apply "Albums" filter chip
+                SpotifyNavigator.applySearchFilter(service, "Albums");
+                HumanBehaviorEngine.applyRandomDelay(2000, 4000);
+                
+                // 4. Scroll and Find the best match
+                AccessibilityNodeInfo result = SpotifyNavigator.scrollAndFuzzyMatch(service, albumName, "Album");
+                if (result != null && SpotifyNavigator.performClick(result)) {
+                    Log.i(TAG, "[AUTO] Opened album: " + albumName);
+                    HumanBehaviorEngine.applyRandomDelay(3000, 5000);
+                    
+                    // 5. Initiate Playback
+                    if (SpotifyNavigator.findAndClickMainPlay(service)) {
+                        Log.i(TAG, "[AUTO] Play clicked on album page");
+                        verifyPlayback(albumName, callback);
+                    } else {
+                        callback.onDone("STEP_FAILED", "PLAY_BUTTON_NOT_FOUND", false, "");
+                    }
+                } else {
+                    callback.onDone("STEP_FAILED", "ALBUM_NOT_FOUND", false, "");
                 }
             } else {
                 callback.onDone("STEP_FAILED", "INPUT_FIELD_NOT_FOUND", false, "");

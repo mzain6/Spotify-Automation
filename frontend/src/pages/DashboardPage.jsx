@@ -76,20 +76,20 @@ const ACTION_LABELS = {
   spotify_like:        "Like current track on Spotify",
   LIKE_CURRENT_SONG:   "Like current track on Spotify",
   SEARCH_AND_PLAY:     "Search and play on Spotify",
-  FOLLOW_ARTIST:       "Follow the artist on Spotify",
   FOLLOW_PLAYLIST:     "Follow a playlist on Spotify",
   SAVE_TO_LIBRARY:     "Save current track to library",
   SKIP_TRACK:          "Skip track with probability",
   ADD_TO_PLAYLIST:     "Add current track to playlist",
   CREATE_PLAYLIST:     "Create a new playlist",
+  PLAY_ALBUM:          "Search and play an album",
   OPEN_SEARCH:         "Open Spotify Search Page",
 };
 
 const NEEDS_QUERY = new Set([
   "SEARCH_AND_PLAY",
-  "FOLLOW_ARTIST",
   "FOLLOW_PLAYLIST",
   "ADD_TO_PLAYLIST",
+  "PLAY_ALBUM",
 ]);
 
 function subtitleForAction(actionType) {
@@ -144,8 +144,10 @@ export default function DashboardPage() {
   const [hourlyLimit, setHourlyLimit] = useState("");
   const [formErrors, setFormErrors] = useState({});
   const [runFeedback, setRunFeedback] = useState({});
-  const [searchType, setSearchType] = useState("SONG"); // SONG, ARTIST, PLAYLIST
+  const [searchType, setSearchType] = useState("SONG"); // SONG, ARTIST, ALBUM, PLAYLIST
   const [artistMode, setArtistMode] = useState("CATALOG"); // CATALOG, THIS_IS, RADIO
+  const [followArtist, setFollowArtist] = useState(false);
+  const [likeSong, setLikeSong] = useState(false);
   /** command_id from /send_command -> task id (for WS STEP_* updates). */
   const pendingTaskByCommandRef = useRef(new Map());
   const taskMetaByIdRef = useRef(new Map());
@@ -388,6 +390,8 @@ export default function DashboardPage() {
           ...actionParams,
           search_type: searchType,
           artist_mode: searchType === "ARTIST" ? artistMode : undefined,
+          follow_artist: searchType === "ARTIST" ? followArtist : false,
+          like_song: searchType === "SONG" ? likeSong : false,
         },
       });
       setTaskName("");
@@ -646,8 +650,8 @@ export default function DashboardPage() {
                     >
                       <option value="LIKE_CURRENT_TRACK">Like Current Track</option>
                       <option value="SEARCH_AND_PLAY">Search and Play</option>
+                      <option value="PLAY_ALBUM">Play Album</option>
                       <option value="OPEN_SEARCH">Open Search Page</option>
-                      <option value="FOLLOW_ARTIST">Follow Artist</option>
                       <option value="FOLLOW_PLAYLIST">Follow Playlist</option>
                       <option value="SAVE_TO_LIBRARY">Save to Library</option>
                       <option value="SKIP_TRACK">Skip Track</option>
@@ -708,6 +712,24 @@ export default function DashboardPage() {
                       </div>
                     </div>
 
+                    {/* Integrated Like Toggle for Songs */}
+                    {searchType === "SONG" && (
+                      <div className={styles.optionGroup}>
+                        <div style={{ marginTop: '4px' }}>
+                          <label className={styles.checkWrap}>
+                            <input
+                              type="checkbox"
+                              checked={likeSong}
+                              onChange={(e) => setLikeSong(e.target.checked)}
+                            />
+                            <span style={{ color: likeSong ? '#22c55e' : 'inherit' }}>
+                              Like Song after playing
+                            </span>
+                          </label>
+                        </div>
+                      </div>
+                    )}
+
                     {searchType === "ARTIST" && (
                       <div className={styles.optionGroup}>
                         <span className={styles.optionLabel}>Artist Mode:</span>
@@ -723,6 +745,20 @@ export default function DashboardPage() {
                               {m.replace("_", " ")}
                             </label>
                           ))}
+                        </div>
+
+                        {/* Integrated Follow Toggle */}
+                        <div style={{ marginTop: '12px' }}>
+                          <label className={styles.checkWrap}>
+                            <input
+                              type="checkbox"
+                              checked={followArtist}
+                              onChange={(e) => setFollowArtist(e.target.checked)}
+                            />
+                            <span style={{ color: followArtist ? '#22c55e' : 'inherit' }}>
+                              Follow Artist
+                            </span>
+                          </label>
                         </div>
                       </div>
                     )}

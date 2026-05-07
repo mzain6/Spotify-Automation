@@ -10,7 +10,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Handles detection of the current Spotify screen and provides methods to navigate
+ * Handles detection of the current Spotify screen and provides methods to
+ * navigate
  * between different parts of the app.
  */
 public class SpotifyNavigator {
@@ -29,49 +30,59 @@ public class SpotifyNavigator {
     public static final String ID_MAIN_PLAY_BUTTON = "com.spotify.music:id/button_play_and_pause";
     public static final String ID_NOW_PLAYING_BAR = "com.spotify.music:id/now_playing_bar_layout";
     public static final String ID_MINI_PLAYER_TITLE = "com.spotify.music:id/title_text";
-    public static final String ID_MINI_PLAYER_SUBTITLE = "com.spotify.music:id/subtitle_slot";
+    public static final String ID_ALBUM_TITLE = "com.spotify.music:id/cwp_header_title";
 
     public enum Screen {
         UNKNOWN, HOME, SEARCH_MAIN, SEARCH_INPUT, ARTIST_PAGE, ALBUM_PAGE, NOW_PLAYING_FULL
     }
 
     public static Screen detectCurrentScreen(AccessibilityNodeInfo root) {
-        if (root == null) return Screen.UNKNOWN;
-        
+        if (root == null)
+            return Screen.UNKNOWN;
+
         boolean hasSearchInput = !root.findAccessibilityNodeInfosByViewId(ID_SEARCH_INPUT_FIELD).isEmpty();
-        
+
         // Use the smart finders for tabs
         AccessibilityNodeInfo searchTab = findSearchTab(root);
         AccessibilityNodeInfo homeTab = findHomeTab(root);
 
         // 1. Prioritize Search Input (if we see an EditText or the hint, we are typing)
-        if (hasSearchInput || findEditableNode(root) != null || !root.findAccessibilityNodeInfosByText("What do you want to listen to?").isEmpty()) {
+        if (hasSearchInput || findEditableNode(root) != null
+                || !root.findAccessibilityNodeInfosByText("What do you want to listen to?").isEmpty()) {
             // Only consider it the typing screen if we don't see the big categories list
-            if (root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/browse_search_bar_container").isEmpty() || hasSearchInput) {
-                 return Screen.SEARCH_INPUT;
+            if (root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/browse_search_bar_container").isEmpty()
+                    || hasSearchInput) {
+                return Screen.SEARCH_INPUT;
             }
         }
-        
+
         // 3. Search Main Page
-        if (searchTab != null && (searchTab.isSelected() || !root.findAccessibilityNodeInfosByText("Search").isEmpty())) {
+        if (searchTab != null
+                && (searchTab.isSelected() || !root.findAccessibilityNodeInfosByText("Search").isEmpty())) {
             return Screen.SEARCH_MAIN;
         }
-        
+
         // 4. Now Playing Full Screen
         if (!root.findAccessibilityNodeInfosByViewId(ID_TRACK_TITLE).isEmpty() && searchTab == null) {
             return Screen.NOW_PLAYING_FULL;
         }
-        
-        // 5. Home Page
+
+        // 5. Album Page
+        if (!root.findAccessibilityNodeInfosByViewId(ID_ALBUM_TITLE).isEmpty()) {
+            return Screen.ALBUM_PAGE;
+        }
+
+        // 6. Home Page
         if (homeTab != null && homeTab.isSelected()) {
             return Screen.HOME;
         }
-        
+
         return Screen.UNKNOWN;
     }
 
     public static boolean navigateToSearch(SpotifyAccessibilityService service) {
-        if (service == null) return false;
+        if (service == null)
+            return false;
 
         // 1. Force Stop and Relaunch Spotify to ensure it's fresh
         forceStopSpotify(service);
@@ -97,10 +108,22 @@ public class SpotifyNavigator {
         // 3. Wait and Poll for the Search button (up to 15 seconds)
         for (int i = 0; i < 30; i++) {
             SystemClock.sleep(500); // Slower, more human-like poll
-            
+
             AccessibilityNodeInfo root = service.getRootInActiveWindow();
-            if (root == null) continue;
-            
+            if (root == null)
+                continue;
+
+            // NEW: Always click Search Tab twice to force a fresh search state
+            List<AccessibilityNodeInfo> tabs = root.findAccessibilityNodeInfosByViewId(ID_SEARCH_TAB);
+            if (!tabs.isEmpty()) {
+                AccessibilityNodeInfo tab = tabs.get(0);
+                Log.i(TAG, "[NAV] Resetting search state (Double-click tab)...");
+                performClick(tab);
+                SystemClock.sleep(1000);
+                performClick(tab);
+                SystemClock.sleep(1000);
+            }
+
             Screen current = detectCurrentScreen(root);
             Log.i(TAG, "[NAV] Polling... Screen=" + current);
 
@@ -110,7 +133,8 @@ public class SpotifyNavigator {
             }
 
             if (current == Screen.SEARCH_MAIN) {
-                if (focusSearchInput(service)) return true;
+                if (focusSearchInput(service))
+                    return true;
             }
 
             // Fallback: If stuck on Now Playing or unknown, press Back
@@ -155,19 +179,22 @@ public class SpotifyNavigator {
     }
 
     private static AccessibilityNodeInfo findNodeByDescRecursive(AccessibilityNodeInfo node, String desc) {
-        if (node == null) return null;
+        if (node == null)
+            return null;
         if (desc.equals(String.valueOf(node.getContentDescription()))) {
             return node;
         }
         for (int i = 0; i < node.getChildCount(); i++) {
             AccessibilityNodeInfo found = findNodeByDescRecursive(node.getChild(i), desc);
-            if (found != null) return found;
+            if (found != null)
+                return found;
         }
         return null;
     }
 
     private static void findAllTextNodes(AccessibilityNodeInfo node, List<AccessibilityNodeInfo> results) {
-        if (node == null) return;
+        if (node == null)
+            return;
         if (node.getText() != null || node.getContentDescription() != null) {
             results.add(node);
         }
@@ -176,39 +203,63 @@ public class SpotifyNavigator {
         }
     }
 
-    public static AccessibilityNodeInfo findNodeByIdAndChild(AccessibilityNodeInfo root, String parentId, String childClass, int childIndex) {
-        if (root == null) return null;
+    public static AccessibilityNodeInfo findNodeByIdAndChild(AccessibilityNodeInfo root, String parentId,
+            String childClass, int childIndex) {
+        if (root == null)
+            return null;
         List<AccessibilityNodeInfo> parents = root.findAccessibilityNodeInfosByViewId(parentId);
-        if (parents.isEmpty()) return null;
-        
+        if (parents.isEmpty())
+            return null;
+
         AccessibilityNodeInfo parent = parents.get(0);
         return findChildByClass(parent, childClass, childIndex);
     }
 
-    private static AccessibilityNodeInfo findChildByClass(AccessibilityNodeInfo parent, String className, int targetIndex) {
+    private static AccessibilityNodeInfo findChildByClass(AccessibilityNodeInfo parent, String className,
+            int targetIndex) {
         int count = 0;
         for (int i = 0; i < parent.getChildCount(); i++) {
             AccessibilityNodeInfo child = parent.getChild(i);
-            if (child == null) continue;
-            
+            if (child == null)
+                continue;
+
             if (child.getClassName() != null && child.getClassName().toString().contains(className)) {
-                if (count == targetIndex) return child;
+                if (count == targetIndex)
+                    return child;
                 count++;
             }
             // Optional: Recursive search within child
             AccessibilityNodeInfo found = findChildByClass(child, className, targetIndex - count);
-            if (found != null) return found;
+            if (found != null)
+                return found;
         }
         return null;
     }
 
     public static AccessibilityNodeInfo findFollowButton(AccessibilityNodeInfo root) {
-        if (root == null) return null;
-        
-        // Search for nodes containing "Follow" (case-insensitive)
-        String[] targets = {"follow", "following"};
+        if (root == null)
+            return null;
+
+        // 1. High-Precision Target: Use the specific container identified in uiauto.dev
+        List<AccessibilityNodeInfo> containers = root
+                .findAccessibilityNodeInfosByViewId("com.spotify.music:id/compose_view_container");
+        if (!containers.isEmpty()) {
+            // Search for "Follow" or "Following" text inside this specific container
+            String[] targets = { "follow", "following" };
+            for (String target : targets) {
+                List<AccessibilityNodeInfo> nodes = containers.get(0).findAccessibilityNodeInfosByText(target);
+                for (AccessibilityNodeInfo node : nodes) {
+                    if (node.isClickable() || (node.getParent() != null && node.getParent().isClickable())) {
+                        Log.i(TAG, "[NAV] Found Follow button in targeted container: " + target);
+                        return node;
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback: Search for nodes containing "Follow" globally (case-insensitive)
+        String[] targets = { "follow", "following" };
         for (String target : targets) {
-            // Find all nodes that might contain the text
             List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText(target);
             for (AccessibilityNodeInfo node : nodes) {
                 if (node.getText() != null) {
@@ -227,19 +278,24 @@ public class SpotifyNavigator {
                 }
             }
         }
-        
-        // Fallback: Manual tree crawl if the system search failed
+
+        // 3. Fallback: Manual tree crawl
         return findNodeByTextRecursive(root, "follow");
     }
 
     private static AccessibilityNodeInfo findNodeByTextRecursive(AccessibilityNodeInfo node, String target) {
-        if (node == null) return null;
-        if (node.getText() != null && node.getText().toString().toLowerCase().contains(target.toLowerCase())) return node;
-        if (node.getContentDescription() != null && node.getContentDescription().toString().toLowerCase().contains(target.toLowerCase())) return node;
-        
+        if (node == null)
+            return null;
+        if (node.getText() != null && node.getText().toString().toLowerCase().contains(target.toLowerCase()))
+            return node;
+        if (node.getContentDescription() != null
+                && node.getContentDescription().toString().toLowerCase().contains(target.toLowerCase()))
+            return node;
+
         for (int i = 0; i < node.getChildCount(); i++) {
             AccessibilityNodeInfo found = findNodeByTextRecursive(node.getChild(i), target);
-            if (found != null) return found;
+            if (found != null)
+                return found;
         }
         return null;
     }
@@ -247,7 +303,7 @@ public class SpotifyNavigator {
     public static boolean clickFollowButton(SpotifyAccessibilityService service) {
         AccessibilityNodeInfo root = service.getRootInActiveWindow();
         AccessibilityNodeInfo followBtn = findFollowButton(root);
-        
+
         if (followBtn != null) {
             if (followBtn.getText() != null && followBtn.getText().toString().equalsIgnoreCase("Following")) {
                 Log.i(TAG, "[NAV] Already following this artist.");
@@ -260,11 +316,30 @@ public class SpotifyNavigator {
     }
 
     public static AccessibilityNodeInfo findScrollableNode(AccessibilityNodeInfo root) {
-        if (root == null) return null;
-        if (root.isScrollable()) return root;
+        if (root == null)
+            return null;
+
+        // 1. SHIELDING: Skip containers that should NEVER be scrolled
+        if (root.getViewIdResourceName() != null) {
+            String id = root.getViewIdResourceName();
+            if (id.contains("navigation_bar") || id.contains("action_bar")) {
+                return null;
+            }
+        }
+
+        // 2. TARGETING: Only return actual content scrollables
+        if (root.isScrollable() && root.getChildCount() > 0) {
+            // Ensure it's not the top-level decor view or root frame
+            if (root.getParent() != null) {
+                return root;
+            }
+        }
+
         for (int i = 0; i < root.getChildCount(); i++) {
-            AccessibilityNodeInfo scrollable = findScrollableNode(root.getChild(i));
-            if (scrollable != null) return scrollable;
+            AccessibilityNodeInfo child = root.getChild(i);
+            AccessibilityNodeInfo found = findScrollableNode(child);
+            if (found != null)
+                return found;
         }
         return null;
     }
@@ -285,7 +360,8 @@ public class SpotifyNavigator {
 
     private static void clickSearchTab(SpotifyAccessibilityService service) {
         AccessibilityNodeInfo root = service.getRootInActiveWindow();
-        if (root == null) return;
+        if (root == null)
+            return;
         AccessibilityNodeInfo tab = findSearchTab(root);
         if (tab != null) {
             performClick(tab);
@@ -294,8 +370,9 @@ public class SpotifyNavigator {
 
     public static boolean applySearchFilter(SpotifyAccessibilityService service, String filterName) {
         AccessibilityNodeInfo root = service.getRootInActiveWindow();
-        if (root == null) return false;
-        
+        if (root == null)
+            return false;
+
         // 1. Look for the "Content filters" container from uiauto.dev
         AccessibilityNodeInfo filterBar = findByContentDescription(root, "Content filters");
         if (filterBar != null) {
@@ -307,7 +384,7 @@ public class SpotifyNavigator {
                 }
             }
         }
-        
+
         // 2. Fallback to global text search
         List<AccessibilityNodeInfo> filters = root.findAccessibilityNodeInfosByText(filterName);
         for (AccessibilityNodeInfo filter : filters) {
@@ -318,9 +395,11 @@ public class SpotifyNavigator {
         }
         return false;
     }
+
     private static void clickHomeTab(SpotifyAccessibilityService service) {
         AccessibilityNodeInfo root = service.getRootInActiveWindow();
-        if (root == null) return;
+        if (root == null)
+            return;
         AccessibilityNodeInfo tab = findHomeTab(root);
         if (tab != null) {
             performClick(tab);
@@ -328,36 +407,78 @@ public class SpotifyNavigator {
     }
 
     private static AccessibilityNodeInfo findSearchTab(AccessibilityNodeInfo root) {
-        if (root == null) return null;
+        if (root == null)
+            return null;
+
+        // SURGICAL: Search inside the navigation bar first
+        List<AccessibilityNodeInfo> navBars = root
+                .findAccessibilityNodeInfosByViewId("com.spotify.music:id/navigation_bar");
+        if (!navBars.isEmpty()) {
+            AccessibilityNodeInfo tab = findByContentDescription(navBars.get(0), "Search, Tab 2 of 4");
+            if (tab != null)
+                return tab;
+        }
+
+        // FALLBACK: Global precise description
+        AccessibilityNodeInfo fallback = findByContentDescription(root, "Search, Tab 2 of 4");
+        if (fallback != null)
+            return fallback;
+
+        // LEGACY: Old ID/Text fallback
         List<AccessibilityNodeInfo> byId = root.findAccessibilityNodeInfosByViewId(ID_SEARCH_TAB);
-        if (!byId.isEmpty()) return byId.get(0);
+        if (!byId.isEmpty())
+            return byId.get(0);
         return findByContentDescription(root, "Search");
     }
 
     private static AccessibilityNodeInfo findHomeTab(AccessibilityNodeInfo root) {
-        if (root == null) return null;
+        if (root == null)
+            return null;
+
+        // SURGICAL: Search inside the navigation bar first
+        List<AccessibilityNodeInfo> navBars = root
+                .findAccessibilityNodeInfosByViewId("com.spotify.music:id/navigation_bar");
+        if (!navBars.isEmpty()) {
+            AccessibilityNodeInfo tab = findByContentDescription(navBars.get(0), "Home, Tab 1 of 4");
+            if (tab != null)
+                return tab;
+        }
+
+        // FALLBACK: Global precise description
+        AccessibilityNodeInfo fallback = findByContentDescription(root, "Home, Tab 1 of 4");
+        if (fallback != null)
+            return fallback;
+
         List<AccessibilityNodeInfo> byId = root.findAccessibilityNodeInfosByViewId(ID_HOME_TAB);
-        if (!byId.isEmpty()) return byId.get(0);
+        if (!byId.isEmpty())
+            return byId.get(0);
         return findByContentDescription(root, "Home");
     }
 
     private static AccessibilityNodeInfo findByContentDescription(AccessibilityNodeInfo root, String text) {
-        if (root == null) return null;
-        if (root.getContentDescription() != null && root.getContentDescription().toString().toLowerCase().contains(text.toLowerCase())) {
-            return root;
+        if (root == null)
+            return null;
+        // Strict match for "Tab X of Y" style strings to avoid false positives
+        if (root.getContentDescription() != null) {
+            String desc = root.getContentDescription().toString();
+            if (desc.equalsIgnoreCase(text) || desc.toLowerCase().contains(text.toLowerCase())) {
+                return root;
+            }
         }
         for (int i = 0; i < root.getChildCount(); i++) {
             AccessibilityNodeInfo found = findByContentDescription(root.getChild(i), text);
-            if (found != null) return found;
+            if (found != null)
+                return found;
         }
         return null;
     }
 
     public static boolean performClick(AccessibilityNodeInfo node) {
-        if (node == null) return false;
-        
+        if (node == null)
+            return false;
+
         String nodeInfo = "ID=" + node.getViewIdResourceName() + ", Class=" + node.getClassName();
-        
+
         // 1. DEEP CLICK FIRST: If the node itself is clickable, click it!
         if (node.isClickable()) {
             if (node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
@@ -387,19 +508,22 @@ public class SpotifyNavigator {
     }
 
     private static boolean clickFirstClickableChild(AccessibilityNodeInfo node) {
-        if (node == null) return false;
+        if (node == null)
+            return false;
         if (node.isClickable() && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
             return true;
         }
         for (int i = 0; i < node.getChildCount(); i++) {
-            if (clickFirstClickableChild(node.getChild(i))) return true;
+            if (clickFirstClickableChild(node.getChild(i)))
+                return true;
         }
         return false;
     }
 
     public static boolean focusSearchInput(SpotifyAccessibilityService service) {
-        if (service == null) return false;
-        
+        if (service == null)
+            return false;
+
         for (int i = 0; i < 10; i++) {
             AccessibilityNodeInfo root = service.getRootInActiveWindow();
             if (root == null) {
@@ -423,14 +547,17 @@ public class SpotifyNavigator {
     }
 
     public static AccessibilityNodeInfo findEditableNode(AccessibilityNodeInfo root) {
-        if (root == null) return null;
-        // Search for any EditText (some might not have isEditable set correctly but still work)
+        if (root == null)
+            return null;
+        // Search for any EditText (some might not have isEditable set correctly but
+        // still work)
         if (root.getClassName() != null && root.getClassName().toString().contains("EditText")) {
             return root;
         }
         for (int i = 0; i < root.getChildCount(); i++) {
             AccessibilityNodeInfo found = findEditableNode(root.getChild(i));
-            if (found != null) return found;
+            if (found != null)
+                return found;
         }
         return null;
     }
@@ -444,7 +571,7 @@ public class SpotifyNavigator {
         }
 
         // 2. Fallback to IDs
-        String[] ids = {ID_SEARCH_INPUT_FIELD, ID_BROWSE_SEARCH_BAR_CONTAINER};
+        String[] ids = { ID_SEARCH_INPUT_FIELD, ID_BROWSE_SEARCH_BAR_CONTAINER };
         for (String id : ids) {
             List<AccessibilityNodeInfo> byId = root.findAccessibilityNodeInfosByViewId(id);
             if (!byId.isEmpty()) {
@@ -455,11 +582,14 @@ public class SpotifyNavigator {
 
         // 3. Fallback to Content Description or Text
         AccessibilityNodeInfo fallback = findByContentDescription(root, "Search artists");
-        if (fallback == null) fallback = findByContentDescription(root, "Search");
+        if (fallback == null)
+            fallback = findByContentDescription(root, "Search");
         if (fallback == null) {
             // New fallback: common hint text in Spotify
-            List<AccessibilityNodeInfo> byHint = root.findAccessibilityNodeInfosByText("What do you want to listen to?");
-            if (!byHint.isEmpty()) fallback = byHint.get(0);
+            List<AccessibilityNodeInfo> byHint = root
+                    .findAccessibilityNodeInfosByText("What do you want to listen to?");
+            if (!byHint.isEmpty())
+                fallback = byHint.get(0);
         }
 
         if (fallback == null) {
@@ -474,30 +604,34 @@ public class SpotifyNavigator {
                 }
             }
         }
-        
+
         return fallback;
     }
 
     public static AccessibilityNodeInfo findResultByType(AccessibilityNodeInfo root, String type) {
-        if (root == null) return null;
-        
+        if (root == null)
+            return null;
+
         Log.i(TAG, "[NAV] Searching for result type: " + type);
 
         // 1. If searching for an Artist, look for the literal labels anywhere on screen
         if (type.equalsIgnoreCase("ARTIST")) {
-            String[] labels = {"Artist", "Verified Artist", "ARTIST"};
+            String[] labels = { "Artist", "Verified Artist", "ARTIST" };
             for (String label : labels) {
                 List<AccessibilityNodeInfo> candidates = root.findAccessibilityNodeInfosByText(label);
                 for (AccessibilityNodeInfo node : candidates) {
                     if (node.getText() != null && node.getText().toString().equalsIgnoreCase(label)) {
-                        // Found the "Artist" label. The name is usually a sibling or in the same container.
+                        // Found the "Artist" label. The name is usually a sibling or in the same
+                        // container.
                         // We want to click the TEXT of the Name, not the whole card.
                         AccessibilityNodeInfo parent = node.getParent();
                         if (parent != null) {
                             for (int j = 0; j < parent.getChildCount(); j++) {
                                 AccessibilityNodeInfo child = parent.getChild(j);
-                                if (child != null && child.getText() != null && !child.getText().toString().equalsIgnoreCase(label)) {
-                                    Log.i(TAG, "[NAV] Found Artist Name text: " + child.getText() + ". Clicking it to OPEN profile.");
+                                if (child != null && child.getText() != null
+                                        && !child.getText().toString().equalsIgnoreCase(label)) {
+                                    Log.i(TAG, "[NAV] Found Artist Name text: " + child.getText()
+                                            + ". Clicking it to OPEN profile.");
                                     return child; // Return the specific text node
                                 }
                             }
@@ -518,37 +652,45 @@ public class SpotifyNavigator {
             List<AccessibilityNodeInfo> subtitles = row.findAccessibilityNodeInfosByViewId(ID_SUBTITLE);
             if (!subtitles.isEmpty() && subtitles.get(0).getText() != null) {
                 String subText = subtitles.get(0).getText().toString().trim();
-                
+
                 if (type.equalsIgnoreCase("ARTIST")) {
                     if (subText.equalsIgnoreCase("Artist") || subText.equalsIgnoreCase("Verified Artist")) {
                         return row;
                     }
-                } else if (type.equalsIgnoreCase("PLAYLIST")) {
-                    if (subText.toLowerCase().contains("playlist")) return row;
+                } else if (type.equalsIgnoreCase("PLAYLIST") || type.equalsIgnoreCase("ALBUM")) {
+                    if (subText.toLowerCase().contains("playlist") || subText.toLowerCase().contains("album"))
+                        return row;
                 } else {
-                    // Default to first non-artist/non-playlist row for SONG
-                    if (!subText.equalsIgnoreCase("Artist") && !subText.toLowerCase().contains("playlist")) {
+                    // Default to first non-artist/non-playlist/non-album row for SONG
+                    if (!subText.equalsIgnoreCase("Artist") &&
+                            !subText.toLowerCase().contains("playlist") &&
+                            !subText.toLowerCase().contains("album")) {
                         return row;
                     }
                 }
             }
         }
-        
+
         // 3. Final desperation: just return the first row if we're looking for a song
-        if (type.equalsIgnoreCase("SONG") && !rows.isEmpty()) return rows.get(0);
+        if (type.equalsIgnoreCase("SONG") && !rows.isEmpty())
+            return rows.get(0);
 
         return null;
     }
 
     public static boolean clickArtistMode(SpotifyAccessibilityService service, String mode, String artistName) {
         AccessibilityNodeInfo root = service.getRootInActiveWindow();
-        if (root == null) return false;
+        if (root == null)
+            return false;
 
         switch (mode.toUpperCase()) {
             case "CATALOG":
-                // Look for the main play/shuffle button (often com.spotify.music:id/button_play_and_pause)
-                List<AccessibilityNodeInfo> playBtns = root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/button_play_and_pause");
-                if (!playBtns.isEmpty()) return performClick(playBtns.get(0));
+                // Look for the main play/shuffle button (often
+                // com.spotify.music:id/button_play_and_pause)
+                List<AccessibilityNodeInfo> playBtns = root
+                        .findAccessibilityNodeInfosByViewId("com.spotify.music:id/button_play_and_pause");
+                if (!playBtns.isEmpty())
+                    return performClick(playBtns.get(0));
                 break;
 
             case "THIS_IS":
@@ -559,7 +701,7 @@ public class SpotifyNavigator {
                 // We find the stable Follow button first, then look for the Button next to it
                 AccessibilityNodeInfo followBtn = findFollowButton(root);
                 AccessibilityNodeInfo moreBtn = null;
-                
+
                 if (followBtn != null && followBtn.getParent() != null) {
                     AccessibilityNodeInfo parent = followBtn.getParent();
                     for (int i = 0; i < parent.getChildCount(); i++) {
@@ -573,16 +715,17 @@ public class SpotifyNavigator {
                         }
                     }
                 }
-                
+
                 // Fallback to global search if neighbor search failed
-                if (moreBtn == null) moreBtn = findByContentDescription(root, "More options");
-                
+                if (moreBtn == null)
+                    moreBtn = findByContentDescription(root, "More options");
+
                 if (moreBtn != null && performClick(moreBtn)) {
                     SystemClock.sleep(1200);
                     // 2. Find and Click "Go to artist radio" using the specific helper + threading
                     final CountDownLatch latch = new CountDownLatch(1);
-                    final boolean[] success = {false};
-                    
+                    final boolean[] success = { false };
+
                     new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
                         try {
                             AccessibilityNodeInfo currentRoot = service.getRootInActiveWindow();
@@ -621,7 +764,11 @@ public class SpotifyNavigator {
                 return performClick(target.get(0));
             }
             // Swipe down logic (Simplified for accessibility service)
-            service.performGlobalAction(android.accessibilityservice.AccessibilityService.GESTURE_SWIPE_UP); // Needs Gesture support or click bottom
+            service.performGlobalAction(android.accessibilityservice.AccessibilityService.GESTURE_SWIPE_UP); // Needs
+                                                                                                             // Gesture
+                                                                                                             // support
+                                                                                                             // or click
+                                                                                                             // bottom
             SystemClock.sleep(1000);
         }
         return false;
@@ -629,21 +776,32 @@ public class SpotifyNavigator {
 
     public static boolean findAndClickMainPlay(SpotifyAccessibilityService service) {
         AccessibilityNodeInfo root = service.getRootInActiveWindow();
-        if (root == null) return false;
-        
+        if (root == null)
+            return false;
+
         // 1. Try known Spotify Play Button IDs first (High Precision)
         String[] playIds = {
-            ID_MAIN_PLAY_BUTTON, 
-            "com.spotify.music:id/play_button", 
-            "com.spotify.music:id/button_play"
+                ID_MAIN_PLAY_BUTTON,
+                "com.spotify.music:id/play_button",
+                "com.spotify.music:id/button_play",
+                "com.spotify.music:id/compose_view" // Radio / New Layout Container
         };
-        
+
         for (String id : playIds) {
             List<AccessibilityNodeInfo> playBtns = root.findAccessibilityNodeInfosByViewId(id);
             if (!playBtns.isEmpty()) {
                 for (AccessibilityNodeInfo btn : playBtns) {
+                    // Specific check for 'Play playlist' description on Radio pages
+                    String desc = btn.getContentDescription() != null
+                            ? btn.getContentDescription().toString().toLowerCase()
+                            : "";
+                    if (desc.equals("play playlist")) {
+                        Log.i(TAG, "[NAV] Found 'Play playlist' on Radio page. Clicking...");
+                        return performClick(btn);
+                    }
+
                     if (btn.isClickable() || (btn.getParent() != null && btn.getParent().isClickable())) {
-                        Log.i(TAG, "[NAV] Found play button via ID. Clicking...");
+                        Log.i(TAG, "[NAV] Found play button via ID (" + id + "). Clicking...");
                         return performClick(btn);
                     }
                 }
@@ -653,18 +811,21 @@ public class SpotifyNavigator {
         // 2. FALLBACK: Pure Data Discovery (No Coordinates)
         List<AccessibilityNodeInfo> allNodes = new java.util.ArrayList<>();
         findAllTextNodes(root, allNodes);
-        
+
         // Prioritized target list
-        String[] primaryTargets = {"play playlist", "shuffle play", "shuffle", "play"};
-        String[] secondaryTargets = {"play artist", "play"};
+        String[] primaryTargets = { "play playlist", "shuffle play", "shuffle", "play" };
+        String[] secondaryTargets = { "play artist", "play" };
 
         for (String target : primaryTargets) {
             for (AccessibilityNodeInfo node : allNodes) {
-                String desc = node.getContentDescription() != null ? node.getContentDescription().toString().toLowerCase() : "";
+                String desc = node.getContentDescription() != null
+                        ? node.getContentDescription().toString().toLowerCase()
+                        : "";
                 String text = node.getText() != null ? node.getText().toString().toLowerCase() : "";
 
                 // RULE 1: EXCLUSION - Skip anything that is clearly a search/find tool
-                if (desc.contains("find") || desc.contains("search") || text.contains("find") || text.contains("search")) {
+                if (desc.contains("find") || desc.contains("search") || text.contains("find")
+                        || text.contains("search")) {
                     continue;
                 }
 
@@ -675,51 +836,68 @@ public class SpotifyNavigator {
                 }
             }
         }
-        
+
         // Final attempt with fuzzy matching but still excluding "find/search"
         for (AccessibilityNodeInfo node : allNodes) {
-            String desc = node.getContentDescription() != null ? node.getContentDescription().toString().toLowerCase() : "";
-            if ((desc.contains("play") || desc.contains("shuffle")) && 
-                !desc.contains("find") && !desc.contains("search")) {
+            String desc = node.getContentDescription() != null ? node.getContentDescription().toString().toLowerCase()
+                    : "";
+            if ((desc.contains("play") || desc.contains("shuffle")) &&
+                    !desc.contains("find") && !desc.contains("search")) {
                 Log.i(TAG, "[NAV] Found play button via fuzzy data match: " + desc);
                 return performClick(node);
             }
         }
-        
+
         return false;
     }
 
-
     public static boolean openArtistRadio(SpotifyAccessibilityService service) {
         AccessibilityNodeInfo root = service.getRootInActiveWindow();
-        if (root == null) return false;
+        if (root == null)
+            return false;
 
         // 1. Find and click the "More Options" (3-dots) button
-        String[] moreDesc = {"More options", "More options for Atif Aslam", "More"};
+        String[] moreDesc = { "More options", "More options for Atif Aslam", "More" };
         AccessibilityNodeInfo moreBtn = null;
         for (String desc : moreDesc) {
             moreBtn = findByContentDescription(root, desc);
-            if (moreBtn != null) break;
+            if (moreBtn != null)
+                break;
         }
 
         if (moreBtn != null && performClick(moreBtn)) {
             Log.i(TAG, "[NAV] Opened More Options menu. Searching for Radio...");
             SystemClock.sleep(1500); // Wait for menu
-            
-            // 2. Click "Go to artist radio" with high precision
-            AccessibilityNodeInfo menuRoot = service.getRootInActiveWindow();
-            List<AccessibilityNodeInfo> allNodes = menuRoot.findAccessibilityNodeInfosByText("artist radio");
-            for (AccessibilityNodeInfo node : allNodes) {
-                if (node.getText() != null) {
-                    String text = node.getText().toString().toLowerCase();
-                    // CRITICAL SAFETY: Never click "Don't play this artist"
-                    if (text.contains("don't") || text.contains("block")) {
-                        continue;
+
+            // 2. High-Precision Search inside the Bottom Sheet container
+            for (int i = 0; i < 3; i++) { // Try 3 times with small scrolls
+                AccessibilityNodeInfo menuRoot = service.getRootInActiveWindow();
+                if (menuRoot == null)
+                    continue;
+
+                // Targeted search by content description as shown in uiauto.dev
+                AccessibilityNodeInfo radioItem = findByContentDescription(menuRoot, "Go to artist radio");
+                if (radioItem == null) {
+                    // Fallback to text search if content-desc is missing
+                    List<AccessibilityNodeInfo> byText = menuRoot.findAccessibilityNodeInfosByText("artist radio");
+                    if (!byText.isEmpty())
+                        radioItem = byText.get(0);
+                }
+
+                if (radioItem != null) {
+                    Log.i(TAG, "[NAV] Found Artist Radio item. Clicking...");
+                    if (performClick(radioItem)) {
+                        SystemClock.sleep(2500); // Wait for Radio Page to load
+                        return findAndClickMainPlay(service); // Start playback on Radio page
                     }
-                    if (text.contains("go to artist radio")) {
-                        Log.i(TAG, "[NAV] Found exact Radio option: " + text + ". Clicking...");
-                        return performClick(node);
-                    }
+                }
+
+                // Scroll the menu container if it exists
+                List<AccessibilityNodeInfo> containers = menuRoot
+                        .findAccessibilityNodeInfosByViewId("com.spotify.music:id/content");
+                if (!containers.isEmpty()) {
+                    containers.get(0).performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+                    SystemClock.sleep(800);
                 }
             }
         }
@@ -728,11 +906,12 @@ public class SpotifyNavigator {
 
     public static boolean findAndPlayThisIsPlaylist(SpotifyAccessibilityService service, String artistName) {
         Log.i(TAG, "[NAV] Browsing Artist Page for Featured section: " + artistName);
-        
-        for (int i = 0; i < 6; i++) {   
+
+        for (int i = 0; i < 6; i++) {
             AccessibilityNodeInfo root = service.getRootInActiveWindow();
-            if (root == null) continue;
-            
+            if (root == null)
+                continue;
+
             // 1. Try to find the playlist card using the uiauto.dev Subtitle ID
             List<AccessibilityNodeInfo> subtitles = root.findAccessibilityNodeInfosByViewId(ID_SUBTITLE);
             for (AccessibilityNodeInfo subtitle : subtitles) {
@@ -740,14 +919,14 @@ public class SpotifyNavigator {
                     String text = subtitle.getText().toString();
                     if (text.contains("This is " + artistName) || text.contains("essential tracks")) {
                         Log.i(TAG, "[NAV] Found Featured playlist card. Targeting specifically...");
-                        
-                        // Fix: Don't just click the parent blindly. 
+
+                        // Fix: Don't just click the parent blindly.
                         // Try to find a clickable child or use a targeted click.
                         if (subtitle.isClickable() && performClick(subtitle)) {
                             SystemClock.sleep(2500);
                             return findAndClickMainPlay(service);
                         }
-                        
+
                         AccessibilityNodeInfo parent = subtitle.getParent();
                         if (parent != null) {
                             // Ensure we click the card but NOT any search icons nearby
@@ -759,11 +938,11 @@ public class SpotifyNavigator {
                     }
                 }
             }
-            
+
             // 2. Scroll the specific scrollable container, not the root
             AccessibilityNodeInfo scrollable = findScrollableNode(root);
             if (scrollable != null) {
-                Log.i(TAG, "[NAV] Scrolling container (" + (i+1) + "/6)...");
+                Log.i(TAG, "[NAV] Scrolling container (" + (i + 1) + "/6)...");
                 scrollable.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
                 SystemClock.sleep(1200);
             } else {
@@ -775,14 +954,28 @@ public class SpotifyNavigator {
         return false;
     }
 
-    public static AccessibilityNodeInfo findBestFuzzyMatch(AccessibilityNodeInfo root, String target) {
+    public static AccessibilityNodeInfo findBestFuzzyMatch(AccessibilityNodeInfo root, String target, String type) {
         List<AccessibilityNodeInfo> rows = root.findAccessibilityNodeInfosByViewId(ID_ROW_ROOT);
-        if (rows.isEmpty()) rows = root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/container");
-        
+        if (rows.isEmpty())
+            rows = root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/container");
+
         AccessibilityNodeInfo bestMatch = null;
         double bestScore = 0;
-        
+
         for (AccessibilityNodeInfo row : rows) {
+            // NEW: Direct Subtitle Matching (Priority 1)
+            if (type != null) {
+                List<AccessibilityNodeInfo> subs = row.findAccessibilityNodeInfosByViewId(ID_SUBTITLE);
+                if (!subs.isEmpty() && subs.get(0).getText() != null) {
+                    String subText = subs.get(0).getText().toString().toLowerCase();
+                    if (subText.contains(type.toLowerCase())) {
+                        Log.i(TAG, "[NAV] Direct Match found by category: " + type);
+                        return row; // Immediately return the first row that matches the type!
+                    }
+                }
+            }
+
+            // Fallback: Fuzzy matching (Priority 2)
             List<AccessibilityNodeInfo> titles = row.findAccessibilityNodeInfosByViewId(ID_TITLE);
             if (!titles.isEmpty() && titles.get(0).getText() != null) {
                 String title = titles.get(0).getText().toString();
@@ -796,20 +989,39 @@ public class SpotifyNavigator {
         return bestMatch;
     }
 
+    public static AccessibilityNodeInfo scrollAndFuzzyMatch(SpotifyAccessibilityService service, String target,
+            String type) {
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        if (root == null)
+            return null;
+
+        AccessibilityNodeInfo match = findBestFuzzyMatch(root, target, type);
+        if (match != null) {
+            Log.i(TAG, "[NAV] Found best match for " + target + " (Type: " + type + ") on first screen.");
+            return match;
+        }
+
+        Log.w(TAG, "[NAV] No high-confidence match found on the first screen for: " + target);
+        return null;
+    }
+
     private static double calculateFuzzyScore(String s1, String s2) {
-        if (s1.contains(s2) || s2.contains(s1)) return 0.9;
+        if (s1.contains(s2) || s2.contains(s1))
+            return 0.9;
         // Simple overlap score
         int matches = 0;
         String[] words = s1.split(" ");
         for (String word : words) {
-            if (s2.contains(word)) matches++;
+            if (s2.contains(word))
+                matches++;
         }
         return (double) matches / words.length;
     }
 
     public static String getCurrentTrackInfo(AccessibilityNodeInfo root) {
-        if (root == null) return "Unknown Track";
-        
+        if (root == null)
+            return "Unknown Track";
+
         // 1. Try Mini-Player IDs first (most common for verification)
         List<AccessibilityNodeInfo> miniTitles = root.findAccessibilityNodeInfosByViewId(ID_MINI_PLAYER_TITLE);
         if (!miniTitles.isEmpty() && miniTitles.get(0).getText() != null) {
@@ -819,23 +1031,23 @@ public class SpotifyNavigator {
         // 2. Fallback to Full-Player IDs
         String title = "Unknown";
         String artist = "";
-        
+
         List<AccessibilityNodeInfo> titleNodes = root.findAccessibilityNodeInfosByViewId(ID_TRACK_TITLE);
         if (!titleNodes.isEmpty() && titleNodes.get(0).getText() != null) {
             title = titleNodes.get(0).getText().toString();
         }
-        
+
         List<AccessibilityNodeInfo> artistNodes = root.findAccessibilityNodeInfosByViewId(ID_TRACK_ARTIST);
         if (!artistNodes.isEmpty() && artistNodes.get(0).getText() != null) {
             artist = artistNodes.get(0).getText().toString();
         }
-        
+
         return artist.isEmpty() ? title : title + " - " + artist;
     }
 
     private static void dismissPopups(AccessibilityNodeInfo root) {
         // Look for common "Not Now", "Close", or "Dismiss" buttons
-        String[] dismissTexts = {"Not now", "Dismiss", "Close", "Maybe later"};
+        String[] dismissTexts = { "Not now", "Dismiss", "Close", "Maybe later" };
         for (String text : dismissTexts) {
             List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText(text);
             for (AccessibilityNodeInfo node : nodes) {
