@@ -4,6 +4,7 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.util.Log;
 import android.content.Context;
 import android.content.Intent;
+import android.app.ActivityManager;
 import android.os.SystemClock;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -77,6 +78,12 @@ public class SpotifyNavigator {
             return Screen.HOME;
         }
 
+        // 7. Check if we are in a 'Deep State' (Artist/Album profile)
+        if (!root.findAccessibilityNodeInfosByViewId(ID_ALBUM_TITLE).isEmpty() || 
+            !root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/artist_name").isEmpty()) {
+            return Screen.UNKNOWN; // Will trigger back button in smartReset
+        }
+
         return Screen.UNKNOWN;
     }
 
@@ -84,72 +91,92 @@ public class SpotifyNavigator {
         if (service == null)
             return false;
 
-        // 1. Force Stop and Relaunch Spotify to ensure it's fresh
-        forceStopSpotify(service);
-        SystemClock.sleep(500); // Shorter pause
-
-        try {
+        Log.i(TAG, "[NAV] --- Starting Smart Navigation ---");
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        
+        // 1. Smart Launch: Check foreground status
+        if (!isSpotifyInForeground(service)) {
+            Log.i(TAG, "[NAV] Spotify not in foreground, launching...");
             Intent intent = service.getPackageManager().getLaunchIntentForPackage(SPOTIFY_PACKAGE);
             if (intent != null) {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 service.startActivity(intent);
-                Log.i(TAG, "[NAV] Triggered fresh Spotify launch");
+                SystemClock.sleep(3000); 
+                root = service.getRootInActiveWindow();
+            }
+        }
+
+        // 2. Smart Reset: If we are on a deep page, go back to main screen
+        smartResetToMain(service);
+        root = service.getRootInActiveWindow();
+
+        // 3. Tab Navigation: FORCE Switch to Search Home
+        Log.i(TAG, "[NAV] Force-clicking Search tab to ensure Global context.");
+        clickSearchTab(service);
+        SystemClock.sleep(1500); // Give it more time to load the search home
+        root = service.getRootInActiveWindow();
+
+        // 4. Clear existing query using "X" button
+        clearSearchQuery(service);
+
+        // 5. Final check/Focus
+        if (detectCurrentScreen(service.getRootInActiveWindow()) != Screen.SEARCH_INPUT) {
+            focusSearchInput(service);
+        }
+
+        return true;
+    }
+
+    public static void smartResetToMain(SpotifyAccessibilityService service) {
+        for (int i = 0; i < 3; i++) {
+            AccessibilityNodeInfo root = service.getRootInActiveWindow();
+            if (root == null) break;
+
+            // If we see the bottom tabs, we are at a "Main" level
+            if (findSearchTab(root) != null) {
+                Log.i(TAG, "[NAV] Main navigation visible, reset complete.");
+                return;
+            }
+
+            Log.i(TAG, "[NAV] Deep page detected, pressing BACK (Attempt " + (i+1) + ")");
+            service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
+            SystemClock.sleep(1000);
+        }
+    }
+
+    public static void clearSearchQuery(SpotifyAccessibilityService service) {
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        if (root == null) return;
+
+        // The "X" button is inside the search bar container
+        // content-desc="Clear search query" or "Cancel"
+        AccessibilityNodeInfo clearBtn = findByContentDescription(root, "Clear search query");
+        if (clearBtn == null) clearBtn = findByContentDescription(root, "Cancel");
+
+        if (clearBtn != null) {
+            Log.i(TAG, "[NAV] Found 'X' button, resetting search bar.");
+            performClick(clearBtn);
+            SystemClock.sleep(800);
+        }
+    }
+
+    public static boolean isSpotifyInForeground(Context context) {
+        try {
+            ActivityManager am = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+            List<ActivityManager.RunningAppProcessInfo> processes = am.getRunningAppProcesses();
+            if (processes != null && !processes.isEmpty()) {
+                ActivityManager.RunningAppProcessInfo top = processes.get(0);
+                if (top.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND) {
+                    for (String pkg : top.pkgList) {
+                        if (SPOTIFY_PACKAGE.equals(pkg)) {
+                            return true;
+                        }
+                    }
+                }
             }
         } catch (Exception e) {
-            Log.e(TAG, "[NAV] Failed to launch Spotify: " + e.getMessage());
+            Log.e(TAG, "[NAV] Error checking foreground status: " + e.getMessage());
         }
-
-        // 2. Wait for UI to stabilize (up to 8 seconds)
-        boolean stabilized = waitForHomeScreen(service);
-        if (!stabilized) {
-            Log.w(TAG, "[NAV] Home screen stabilization timed out, continuing anyway...");
-        }
-
-        // 3. Wait and Poll for the Search button (up to 15 seconds)
-        for (int i = 0; i < 30; i++) {
-            SystemClock.sleep(500); // Slower, more human-like poll
-
-            AccessibilityNodeInfo root = service.getRootInActiveWindow();
-            if (root == null)
-                continue;
-
-            // NEW: Always click Search Tab twice to force a fresh search state
-            List<AccessibilityNodeInfo> tabs = root.findAccessibilityNodeInfosByViewId(ID_SEARCH_TAB);
-            if (!tabs.isEmpty()) {
-                AccessibilityNodeInfo tab = tabs.get(0);
-                Log.i(TAG, "[NAV] Resetting search state (Double-click tab)...");
-                performClick(tab);
-                SystemClock.sleep(1000);
-                performClick(tab);
-                SystemClock.sleep(1000);
-            }
-
-            Screen current = detectCurrentScreen(root);
-            Log.i(TAG, "[NAV] Polling... Screen=" + current);
-
-            if (current == Screen.SEARCH_INPUT) {
-                Log.i(TAG, "[NAV] Target reached: Search Input active");
-                return true;
-            }
-
-            if (current == Screen.SEARCH_MAIN) {
-                if (focusSearchInput(service))
-                    return true;
-            }
-
-            // Fallback: If stuck on Now Playing or unknown, press Back
-            if (current == Screen.NOW_PLAYING_FULL || (i > 10 && i % 5 == 0)) {
-                Log.i(TAG, "[NAV] Clearing overlay with Back button...");
-                service.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK);
-                SystemClock.sleep(1000); // Give time for transition
-            } else {
-                // Keep trying to click the Search tab
-                clickSearchTab(service);
-                SystemClock.sleep(800); // Wait after clicking tab
-            }
-        }
-
-        Log.e(TAG, "[NAV] Navigation to Search timed out or failed");
         return false;
     }
 
@@ -358,14 +385,16 @@ public class SpotifyNavigator {
         return false;
     }
 
-    private static void clickSearchTab(SpotifyAccessibilityService service) {
+    public static boolean clickSearchTab(SpotifyAccessibilityService service) {
         AccessibilityNodeInfo root = service.getRootInActiveWindow();
         if (root == null)
-            return;
+            return false;
         AccessibilityNodeInfo tab = findSearchTab(root);
         if (tab != null) {
-            performClick(tab);
+            Log.i(TAG, "[NAV] Clicking Search tab...");
+            return performClick(tab);
         }
+        return false;
     }
 
     public static boolean applySearchFilter(SpotifyAccessibilityService service, String filterName) {
@@ -774,6 +803,31 @@ public class SpotifyNavigator {
         return false;
     }
 
+    public static boolean pausePlayback(SpotifyAccessibilityService service) {
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        if (root == null) return false;
+
+        // 1. Search for a button specifically labeled "Pause" (Most accurate)
+        AccessibilityNodeInfo pauseBtn = findByContentDescription(root, "Pause");
+        if (pauseBtn != null) {
+            Log.i(TAG, "[NAV] Found button with 'Pause' description. Clicking...");
+            return performClick(pauseBtn);
+        }
+
+        // 2. Fallback: Find the main play/pause button and check its state
+        List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(ID_MAIN_PLAY_BUTTON);
+        for (AccessibilityNodeInfo node : nodes) {
+            String desc = node.getContentDescription() != null ? node.getContentDescription().toString().toLowerCase() : "";
+            if (desc.contains("pause")) {
+                Log.i(TAG, "[NAV] Found main button in Pause state. Clicking...");
+                return performClick(node);
+            }
+        }
+        
+        Log.i(TAG, "[NAV] No active Pause button found. Music might already be stopped.");
+        return false;
+    }
+
     public static boolean findAndClickMainPlay(SpotifyAccessibilityService service) {
         AccessibilityNodeInfo root = service.getRootInActiveWindow();
         if (root == null)
@@ -1022,10 +1076,19 @@ public class SpotifyNavigator {
         if (root == null)
             return "Unknown Track";
 
-        // 1. Try Mini-Player IDs first (most common for verification)
-        List<AccessibilityNodeInfo> miniTitles = root.findAccessibilityNodeInfosByViewId(ID_MINI_PLAYER_TITLE);
-        if (!miniTitles.isEmpty() && miniTitles.get(0).getText() != null) {
-            return miniTitles.get(0).getText().toString();
+        // 1. Try Mini-Player (Now Playing Bar)
+        List<AccessibilityNodeInfo> miniPlayer = root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/now_playing_bar_layout");
+        if (!miniPlayer.isEmpty()) {
+            AccessibilityNodeInfo bar = miniPlayer.get(0);
+            String title = findTextByIdRecursive(bar, "com.spotify.music:id/title");
+            if (title == null) title = findTextByIdRecursive(bar, "com.spotify.music:id/track_name");
+            
+            String artist = findTextByIdRecursive(bar, "com.spotify.music:id/artist_name");
+            if (artist == null) artist = findTextByIdRecursive(bar, "com.spotify.music:id/subtitle");
+
+            if (title != null) {
+                return (artist != null) ? title + " - " + artist : title;
+            }
         }
 
         // 2. Fallback to Full-Player IDs
@@ -1045,6 +1108,15 @@ public class SpotifyNavigator {
         return artist.isEmpty() ? title : title + " - " + artist;
     }
 
+    private static String findTextByIdRecursive(AccessibilityNodeInfo node, String id) {
+        if (node == null) return null;
+        List<AccessibilityNodeInfo> targets = node.findAccessibilityNodeInfosByViewId(id);
+        if (!targets.isEmpty() && targets.get(0).getText() != null) {
+            return targets.get(0).getText().toString();
+        }
+        return null;
+    }
+
     private static void dismissPopups(AccessibilityNodeInfo root) {
         // Look for common "Not Now", "Close", or "Dismiss" buttons
         String[] dismissTexts = { "Not now", "Dismiss", "Close", "Maybe later" };
@@ -1057,5 +1129,179 @@ public class SpotifyNavigator {
                 }
             }
         }
+    }
+
+    public static void skipTrack(SpotifyAccessibilityService service) {
+        Log.i(TAG, "[NAV] Attempting to skip track...");
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        if (root == null) return;
+        
+        String[] skipIds = {
+            "com.spotify.music:id/button_skip_next",
+            "com.spotify.music:id/skip_next"
+        };
+        
+        for (String id : skipIds) {
+            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
+            for (AccessibilityNodeInfo node : nodes) {
+                if (node.isClickable() && node.isEnabled()) {
+                    node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                    Log.i(TAG, "[NAV] Clicked skip button by ID: " + id);
+                    return;
+                }
+            }
+        }
+        findAndClickByTextRecursive(root, "Next", true);
+    }
+
+    public static void findAndClickLike(SpotifyAccessibilityService service) {
+        Log.i(TAG, "[NAV] Attempting to like current track...");
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        if (root == null) return;
+
+        String[] likeIds = {
+            "com.spotify.music:id/button_add",
+            "com.spotify.music:id/button_heart",
+            "com.spotify.music:id/heart_button"
+        };
+
+        for (String id : likeIds) {
+            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
+            for (AccessibilityNodeInfo node : nodes) {
+                if (node.isClickable() && node.isEnabled()) {
+                    node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                    Log.i(TAG, "[NAV] Clicked like button by ID: " + id);
+                    return;
+                }
+            }
+        }
+    }
+
+    public static void clickFollowOnArtistPage(SpotifyAccessibilityService service) {
+        Log.i(TAG, "[NAV] Attempting to follow artist...");
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        if (root == null) return;
+        findAndClickByTextRecursive(root, "FOLLOW", false);
+    }
+    /**
+     * Navigates to the "Your Library" tab at the bottom.
+     */
+    public static boolean navigateToLibrary(SpotifyAccessibilityService service) {
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        if (root == null) return false;
+        
+        // 1. Surgical Discovery: Search inside the navigation bar first
+        List<AccessibilityNodeInfo> navBars = root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/navigation_bar");
+        if (!navBars.isEmpty()) {
+            AccessibilityNodeInfo tab = findByContentDescription(navBars.get(0), "Your Library, Tab 3 of 4");
+            if (tab != null && performClick(tab)) {
+                Log.i("SpotifyBot", "[NAV] Navigated to Your Library via precise nav bar target");
+                return true;
+            }
+        }
+
+        // 2. Fallback: Search globally by text/desc
+        AccessibilityNodeInfo fallback = findByContentDescription(root, "Your Library, Tab 3 of 4");
+        if (fallback == null) fallback = findNodeByTextRecursive(root, "Your Library");
+        
+        if (fallback != null && performClick(fallback)) {
+            Log.i("SpotifyBot", "[NAV] Navigated to Your Library via fallback");
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Clicks the Create (+) icon in the Library screen.
+     */
+    public static boolean clickCreatePlaylistIcon(SpotifyAccessibilityService service) {
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        if (root == null) return false;
+
+        // Use the specific resource ID provided: com.spotify.music:id/button_create_container
+        List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/button_create_container");
+        if (!nodes.isEmpty() && performClick(nodes.get(0))) {
+            Log.i("SpotifyBot", "[AUTO] Clicked Create Playlist container");
+            return true;
+        }
+        return false;
+    }
+
+    public static boolean clickCreatePlaylistOption(SpotifyAccessibilityService service) {
+        return findAndClickByTextRecursive(service.getRootInActiveWindow(), "Playlist", true);
+    }
+
+    /**
+     * Clicks the "Add playlist to Your Library" button.
+     */
+    public static boolean clickAddToLibrary(SpotifyAccessibilityService service) {
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        if (root == null) return false;
+
+        // Use the specific resource ID and content-desc provided
+        List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/compose_view");
+        for (AccessibilityNodeInfo node : nodes) {
+            CharSequence desc = node.getContentDescription();
+            if (desc != null && desc.toString().equalsIgnoreCase("Add playlist to Your Library")) {
+                if (performClick(node)) {
+                    Log.i("SpotifyBot", "[AUTO] Clicked Add to Library");
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    public static boolean isCurrentTrackLiked(SpotifyAccessibilityService service) {
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        if (root == null) return false;
+
+        String[] likeIds = {
+            "com.spotify.music:id/button_add",
+            "com.spotify.music:id/button_heart",
+            "com.spotify.music:id/heart_button"
+        };
+
+        for (String id : likeIds) {
+            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
+            for (AccessibilityNodeInfo node : nodes) {
+                CharSequence desc = node.getContentDescription();
+                if (desc != null) {
+                    String d = desc.toString().toLowerCase();
+                    // Content descriptions vary by locale but usually contain "Remove" or "Liked" or "Added" when liked
+                    if (d.contains("remove") || d.contains("liked") || d.contains("added")) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    public static boolean findAndClickByTextRecursive(AccessibilityNodeInfo node, String text, boolean exact) {
+        if (node == null) return false;
+        
+        CharSequence contentDescription = node.getContentDescription();
+        CharSequence nodeText = node.getText();
+        
+        boolean match = false;
+        if (exact) {
+            match = (contentDescription != null && text.equalsIgnoreCase(contentDescription.toString())) ||
+                    (nodeText != null && text.equalsIgnoreCase(nodeText.toString()));
+        } else {
+            match = (contentDescription != null && contentDescription.toString().toUpperCase().contains(text.toUpperCase())) ||
+                    (nodeText != null && nodeText.toString().toUpperCase().contains(text.toUpperCase()));
+        }
+
+        if (match && node.isClickable()) {
+            node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            Log.i(TAG, "[NAV] Clicked element with text: " + text);
+            return true;
+        }
+
+        for (int i = 0; i < node.getChildCount(); i++) {
+            if (findAndClickByTextRecursive(node.getChild(i), text, exact)) return true;
+        }
+        return false;
     }
 }

@@ -208,6 +208,13 @@ public class BackendSocketService extends Service {
                         } else if ("DISPATCH_COMMAND".equals(type)) {
                             commandQueue.add(payload);
                             processNextCommand();
+                        } else if ("STOP_SESSION".equals(type)) {
+                            SpotifyUiAutomation.requestStopSession();
+                        } else if ("SESSION_CONTROL".equals(type)) {
+                            String action = payload.optString("action");
+                            if (action != null) {
+                                SpotifyUiAutomation.requestControlAction(action);
+                            }
                         }
                     } catch (Exception e) {
                         Log.e(TAG, "[WS_MESSAGE_PARSE_ERROR] " + e.getMessage());
@@ -282,29 +289,68 @@ public class BackendSocketService extends Service {
             return;
         }
 
+        if (payload.optBoolean("is_session", false)) {
+            Log.i(TAG, "[SESSION] Starting loop for cmd=" + commandId);
+            SpotifyUiAutomation.executeSessionLoop(getApplicationContext(), payload, new SpotifyUiAutomation.ResultCallback() {
+                @Override
+                public void onDone(String cmdId, String devId, String outcome, String trackName, boolean alreadyLiked, String likeState, String reasonCode) {
+                    try {
+                        if (webSocket != null) {
+                            JSONObject ok = new JSONObject().put("type", "SESSION_DONE").put("command_id", cmdId).put("outcome", outcome);
+                            webSocket.send(ok.toString());
+                        }
+                    } catch (Exception ignored) {}
+                    commandQueue.completed();
+                    mainHandler.post(BackendSocketService.this::processNextCommand);
+                }
+
+                @Override
+                public void onStep(String cmdId, String devId, String stepName, String message) {
+                    try {
+                        if (webSocket != null) {
+                            JSONObject step = new JSONObject()
+                                    .put("type", "STEP_LOG")
+                                    .put("command_id", cmdId)
+                                    .put("device_id", devId)
+                                    .put("step_name", stepName)
+                                    .put("message", message);
+                            
+                            // Important: If this is a track update, check for liked status suffix
+                            if ("TRACK_UPDATE".equals(stepName)) {
+                                if (message != null && message.contains("|LIKED=")) {
+                                    String[] parts = message.split("\\|LIKED=");
+                                    step.put("track_name", parts[0]);
+                                    step.put("message", parts[0]);
+                                    step.put("already_liked", Boolean.parseBoolean(parts[1]));
+                                    step.put("like_state", Boolean.parseBoolean(parts[1]) ? "already_liked" : "");
+                                } else {
+                                    step.put("track_name", message);
+                                }
+                            }
+                            
+                            webSocket.send(step.toString());
+                        }
+                    } catch (Exception ignored) {}
+                }
+            });
+            return;
+        }
+
         SpotifyUiAutomation.runLikeDispatch(getApplicationContext(), payload, new SpotifyUiAutomation.ResultCallback() {
             @Override
-            public void onDone(String outcome, String trackName, boolean alreadyLiked, String likeState) {
+            public void onDone(String cmdId, String devId, String outcome, String trackName, boolean alreadyLiked, String likeState, String reasonCode) {
                 try {
                     if (webSocket != null) {
-                        if ("LIKED".equals(outcome) || "SUCCESS".equals(outcome)) {
-                            JSONObject ok = new JSONObject()
-                                    .put("type", "STEP_OK")
-                                    .put("command_id", commandId)
-                                    .put("track_name", trackName != null ? trackName : "")
-                                    .put("already_liked", alreadyLiked)
-                                    .put("like_state", likeState != null ? likeState : "");
-                            webSocket.send(ok.toString());
-                        } else if ("NAV_OK".equals(outcome)) {
-                            JSONObject ok = new JSONObject()
-                                    .put("type", "STEP_OK")
-                                    .put("command_id", commandId)
-                                    .put("step_name", "Opened Search Page");
-                            webSocket.send(ok.toString());
-                        } else {
-                            sendStepFailed(webSocket, commandId, outcome);
-                        }
-                        webSocket.send(new JSONObject().put("type", "COMMAND_DONE").put("command_id", commandId).toString());
+                        JSONObject ok = new JSONObject()
+                                .put("type", "COMMAND_DONE")
+                                .put("command_id", cmdId)
+                                .put("device_id", devId)
+                                .put("outcome", outcome)
+                                .put("track_name", trackName != null ? trackName : "")
+                                .put("already_liked", alreadyLiked)
+                                .put("like_state", likeState != null ? likeState : "")
+                                .put("reason_code", reasonCode != null ? reasonCode : "");
+                        webSocket.send(ok.toString());
                     }
                 } catch (Exception e) {
                     Log.e(TAG, "[DISPATCH_CALLBACK] error=" + e.getMessage());
@@ -315,13 +361,28 @@ public class BackendSocketService extends Service {
             }
 
             @Override
-            public void onStep(String type, String message) {
+            public void onStep(String cmdId, String devId, String stepName, String message) {
                 try {
                     if (webSocket != null) {
                         JSONObject step = new JSONObject()
-                                .put("type", type)
-                                .put("command_id", commandId)
-                                .put("step_name", message);
+                                .put("type", "STEP_LOG")
+                                .put("command_id", cmdId)
+                                .put("device_id", devId)
+                                .put("step_name", stepName)
+                                .put("message", message);
+                        
+                        if ("TRACK_UPDATE".equals(stepName)) {
+                            if (message != null && message.contains("|LIKED=")) {
+                                String[] parts = message.split("\\|LIKED=");
+                                step.put("track_name", parts[0]);
+                                step.put("message", parts[0]);
+                                step.put("already_liked", Boolean.parseBoolean(parts[1]));
+                                step.put("like_state", Boolean.parseBoolean(parts[1]) ? "already_liked" : "");
+                            } else {
+                                step.put("track_name", message);
+                            }
+                        }
+                        
                         webSocket.send(step.toString());
                     }
                 } catch (Exception e) {

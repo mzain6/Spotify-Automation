@@ -115,3 +115,18 @@ class SendCommandResponse(BaseModel):
     command_id: str
     run_id: str
     status: str = "dispatched"
+class SessionCreate(BaseModel):
+    task_id: int
+    device_id: str
+    start_time: str # ISO format or HH:MM
+    end_time: str   # ISO format or HH:MM
+
+
+class SessionOut(BaseModel):
+    id: int
+    task_id: int
+    device_id: str
+    start_time: str
+    end_time: str
+    status: str
+    created_at: str

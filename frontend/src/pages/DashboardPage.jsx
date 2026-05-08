@@ -136,12 +136,7 @@ export default function DashboardPage() {
   const [tasksLoading, setTasksLoading] = useState(true);
   const [completedOutputs, setCompletedOutputs] = useState([]);
   const [taskName, setTaskName] = useState("");
-  const [actionType, setActionType] = useState("LIKE_CURRENT_TRACK");
   const [searchQuery, setSearchQuery] = useState("");
-  const [playDuration, setPlayDuration] = useState("30");
-  const [skipProbability, setSkipProbability] = useState("0.1");
-  const [dailyLimit, setDailyLimit] = useState("");
-  const [hourlyLimit, setHourlyLimit] = useState("");
   const [formErrors, setFormErrors] = useState({});
   const [runFeedback, setRunFeedback] = useState({});
   const [searchType, setSearchType] = useState("SONG"); // SONG, ARTIST, ALBUM, PLAYLIST
@@ -231,7 +226,10 @@ export default function DashboardPage() {
       if (cmdId && pendingTaskByCommandRef.current.has(cmdId)) {
         const taskId = pendingTaskByCommandRef.current.get(cmdId);
         // We need a helper to update feedback steps
-        const addStep = (type, text, state) => {
+        const addStep = (type, text, state, devId) => {
+          const deviceLabel = devId ? labelForDevice(devId) : "";
+          const fullText = deviceLabel ? `[${deviceLabel}] ${text}` : text;
+          
           setRunFeedback((prev) => {
             const current = prev[taskId] || { steps: [] };
             return {
@@ -243,7 +241,7 @@ export default function DashboardPage() {
                   {
                     id: Math.random().toString(36).substr(2, 9),
                     type,
-                    text,
+                    text: fullText,
                     time: new Date().toLocaleTimeString([], {
                       hour: "2-digit",
                       minute: "2-digit",
@@ -257,11 +255,12 @@ export default function DashboardPage() {
         };
 
         if (msg.type === "STEP_STARTED") {
-          addStep("START", msg.step_name || "Starting step...", "running");
-        } else if (msg.type === "STEP_OK") {
+          addStep("START", msg.step_name || "Starting step...", "running", msg.device_id);
+        } else if (msg.type === "STEP_OK" || msg.type === "TRACK_UPDATE") {
           const name = msg.track_name || "";
           const detail = name ? `: ${name}` : "";
-          addStep("OK", (msg.step_name || "Step successful") + detail, "running");
+          const baseText = msg.type === "TRACK_UPDATE" ? "Playing" : (msg.step_name || "Step successful");
+          addStep("OK", baseText + detail, "running", msg.device_id);
 
           // Only move to "Recent successful runs" if it's a LIKE task
           const taskMeta = taskMetaByIdRef.current.get(taskId);
@@ -277,10 +276,10 @@ export default function DashboardPage() {
             setTasks((prevTasks) => prevTasks.filter((task) => task.id !== taskId));
           }
         } else if (msg.type === "STEP_FAILED") {
-          addStep("FAIL", "Failed: " + (msg.reason_code || "UNKNOWN"), "fail");
+          addStep("FAIL", "Failed: " + (msg.reason_code || "UNKNOWN"), "fail", msg.device_id);
         } else if (msg.type === "COMMAND_DONE") {
           pendingTaskByCommandRef.current.delete(cmdId);
-          addStep("DONE", "Task completed", "ok");
+          addStep("DONE", "Task completed", "ok", msg.device_id);
         }
       }
       if (msg.type === "DEVICE_REGISTRY") {
@@ -362,12 +361,9 @@ export default function DashboardPage() {
     if (!taskName.trim()) {
       errors.taskName = "Task name is required";
     }
-    if (NEEDS_QUERY.has(actionType) && !searchQuery.trim()) {
-      errors.searchQuery = "Search query is required for this action";
-    }
-    const skip = parseFloat(skipProbability);
-    if (skipProbability !== "" && (isNaN(skip) || skip < 0 || skip > 1)) {
-      errors.skipProbability = "Must be between 0 and 1";
+    // Search query is required for SEARCH_AND_PLAY tasks, but treated as Playlist Name for CREATE_PLAYLIST
+    if (!searchQuery.trim()) {
+      errors.searchQuery = searchType === "CREATE_PLAYLIST" ? "Playlist name is required" : "Search query is required";
     }
     setFormErrors(errors);
     return Object.keys(errors).length === 0;
@@ -376,18 +372,20 @@ export default function DashboardPage() {
   async function handleCreateTask(e) {
     e.preventDefault();
     if (!validateForm()) return;
-    const actionParams = {};
-    if (playDuration !== "") actionParams.play_duration = Number(playDuration);
-    if (skipProbability !== "") actionParams.skip_probability = Number(skipProbability);
-    if (dailyLimit !== "") actionParams.daily_limit = Number(dailyLimit);
-    if (hourlyLimit !== "") actionParams.hourly_limit = Number(hourlyLimit);
+    
+    // Map Search Type to Bot Action
+    let finalActionType = "SEARCH_AND_PLAY";
+    if (searchType === "ARTIST") finalActionType = "PLAY_ARTIST";
+    if (searchType === "ALBUM") finalActionType = "PLAY_ALBUM";
+    if (searchType === "PLAYLIST") finalActionType = "PLAY_PLAYLIST";
+    if (searchType === "CREATE_PLAYLIST") finalActionType = "create_playlist";
+
     try {
       await createTask({
         task_name: taskName.trim(),
-        action_type: actionType,
+        action_type: finalActionType,
         search_query: searchQuery.trim(),
         action_params: {
-          ...actionParams,
           search_type: searchType,
           artist_mode: searchType === "ARTIST" ? artistMode : undefined,
           follow_artist: searchType === "ARTIST" ? followArtist : false,
@@ -396,10 +394,6 @@ export default function DashboardPage() {
       });
       setTaskName("");
       setSearchQuery("");
-      setPlayDuration("30");
-      setSkipProbability("0.1");
-      setDailyLimit("");
-      setHourlyLimit("");
       setFormErrors({});
       await loadTasks();
     } catch {
@@ -516,13 +510,22 @@ export default function DashboardPage() {
               <span className={styles.liveMeta}>{rttSuffix}</span>
             </div>
           </div>
-          <button
-            type="button"
-            className={styles.logout}
-            onClick={handleLogout}
-          >
-            Log out
-          </button>
+          <div className={styles.headerActions}>
+            <button
+              type="button"
+              className={styles.sessionBtn}
+              onClick={() => navigate("/sessions")}
+            >
+              Sessions
+            </button>
+            <button
+              type="button"
+              className={styles.logout}
+              onClick={handleLogout}
+            >
+              Log out
+            </button>
+          </div>
         </header>
 
         <div className={styles.grid}>
@@ -600,8 +603,8 @@ export default function DashboardPage() {
                             <IconTrash />
                           </button>
                         </div>
-                        <TaskTimeline feedback={fb} />
                       </div>
+                      <TaskTimeline feedback={fb} />
                     </article>
                   );
                 })}
@@ -625,8 +628,6 @@ export default function DashboardPage() {
             <div className={styles.newTask}>
               <h3 className={styles.newTaskTitle}>New task</h3>
               <form onSubmit={handleCreateTask}>
-
-                {/* Row 1: Task Name + Action Type */}
                 <div className={styles.formGrid}>
                   <div className={styles.floatWrap}>
                     <input
@@ -640,180 +641,95 @@ export default function DashboardPage() {
                     <label className={styles.floatLabel} htmlFor="task-name">Task name</label>
                     {formErrors.taskName && <span className={styles.fieldError}>{formErrors.taskName}</span>}
                   </div>
-                  <div className={styles.selectWrap}>
-                    <label className={styles.selectLabel} htmlFor="task-action">Action type</label>
-                    <select
-                      id="task-action"
-                      className={styles.selectNative}
-                      value={actionType}
-                      onChange={(e) => { setActionType(e.target.value); setFormErrors({}); }}
-                    >
-                      <option value="LIKE_CURRENT_TRACK">Like Current Track</option>
-                      <option value="SEARCH_AND_PLAY">Search and Play</option>
-                      <option value="PLAY_ALBUM">Play Album</option>
-                      <option value="OPEN_SEARCH">Open Search Page</option>
-                      <option value="FOLLOW_PLAYLIST">Follow Playlist</option>
-                      <option value="SAVE_TO_LIBRARY">Save to Library</option>
-                      <option value="SKIP_TRACK">Skip Track</option>
-                      <option value="ADD_TO_PLAYLIST">Add to Playlist</option>
-                      <option value="CREATE_PLAYLIST">Create Playlist</option>
-                    </select>
-                    <span className={styles.selectArrow} aria-hidden />
-                  </div>
-                </div>
-
-                {/* Row 2: Search Query (conditional) + Play Duration */}
-                <div className={styles.formGrid}>
-                  {NEEDS_QUERY.has(actionType) ? (
-                    <div className={styles.floatWrap}>
-                      <input
-                        id="search-query"
-                        className={`${styles.floatInput}${formErrors.searchQuery ? " " + styles.inputError : ""}`}
-                        placeholder=" "
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                        autoComplete="off"
-                      />
-                      <label className={styles.floatLabel} htmlFor="search-query">Search query</label>
-                      {formErrors.searchQuery && <span className={styles.fieldError}>{formErrors.searchQuery}</span>}
-                    </div>
-                  ) : <div />}
                   <div className={styles.floatWrap}>
                     <input
-                      id="play-duration"
-                      type="number"
-                      min="1"
-                      className={styles.floatInput}
+                      id="search-query"
+                      className={`${styles.floatInput}${formErrors.searchQuery ? " " + styles.inputError : ""}`}
                       placeholder=" "
-                      value={playDuration}
-                      onChange={(e) => setPlayDuration(e.target.value)}
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      autoComplete="off"
                     />
-                    <label className={styles.floatLabel} htmlFor="play-duration">Play duration (sec)</label>
+                    <label className={styles.floatLabel} htmlFor="search-query">
+                      {searchType === "CREATE_PLAYLIST" ? "Playlist Name" : "Search query (Artist, Album, etc.)"}
+                    </label>
+                    {formErrors.searchQuery && <span className={styles.fieldError}>{formErrors.searchQuery}</span>}
                   </div>
                 </div>
 
-                {/* Row 2.5: Search Type & Artist Mode (Dynamic) */}
-                {actionType === "SEARCH_AND_PLAY" && (
-                  <div className={styles.dynamicOptions}>
+                {/* Row 2: Search Type & Mode (Dynamic) */}
+                <div className={styles.dynamicOptions}>
+                  <div className={styles.optionGroup}>
+                    <span className={styles.optionLabel}>Search Type:</span>
+                    <div className={styles.checkboxRow}>
+                      {["SONG", "ARTIST", "PLAYLIST", "ALBUM", "CREATE_PLAYLIST"].map((t) => (
+                        <label key={t} className={styles.checkWrap}>
+                          <input
+                            type="radio"
+                            name="searchType"
+                            checked={searchType === t}
+                            onChange={() => setSearchType(t)}
+                          />
+                          {t === "CREATE_PLAYLIST" ? "Create Playlist" : t.charAt(0) + t.slice(1).toLowerCase()}
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  {searchType === "SONG" && (
                     <div className={styles.optionGroup}>
-                      <span className={styles.optionLabel}>Search Type:</span>
+                      <div style={{ marginTop: '4px' }}>
+                        <label className={styles.checkWrap}>
+                          <input
+                            type="checkbox"
+                            checked={likeSong}
+                            onChange={(e) => setLikeSong(e.target.checked)}
+                          />
+                          <span style={{ color: likeSong ? '#22c55e' : 'inherit' }}>
+                            Like Song after playing
+                          </span>
+                        </label>
+                      </div>
+                    </div>
+                  )}
+
+                  {searchType === "ARTIST" && (
+                    <div className={styles.optionGroup}>
+                      <span className={styles.optionLabel}>Artist Mode:</span>
                       <div className={styles.checkboxRow}>
-                        {["SONG", "ARTIST", "PLAYLIST"].map((t) => (
-                          <label key={t} className={styles.checkWrap}>
+                        {["CATALOG", "THIS_IS", "RADIO"].map((m) => (
+                          <label key={m} className={styles.checkWrap}>
                             <input
                               type="radio"
-                              name="searchType"
-                              checked={searchType === t}
-                              onChange={() => setSearchType(t)}
+                              name="artistMode"
+                              checked={artistMode === m}
+                              onChange={() => setArtistMode(m)}
                             />
-                            {t.charAt(0) + t.slice(1).toLowerCase()}
+                            {m.replace("_", " ")}
                           </label>
                         ))}
                       </div>
+                      <div style={{ marginTop: '12px' }}>
+                        <label className={styles.checkWrap}>
+                          <input
+                            type="checkbox"
+                            checked={followArtist}
+                            onChange={(e) => setFollowArtist(e.target.checked)}
+                          />
+                          <span style={{ color: followArtist ? '#22c55e' : 'inherit' }}>
+                            Follow Artist
+                          </span>
+                        </label>
+                      </div>
                     </div>
-
-                    {/* Integrated Like Toggle for Songs */}
-                    {searchType === "SONG" && (
-                      <div className={styles.optionGroup}>
-                        <div style={{ marginTop: '4px' }}>
-                          <label className={styles.checkWrap}>
-                            <input
-                              type="checkbox"
-                              checked={likeSong}
-                              onChange={(e) => setLikeSong(e.target.checked)}
-                            />
-                            <span style={{ color: likeSong ? '#22c55e' : 'inherit' }}>
-                              Like Song after playing
-                            </span>
-                          </label>
-                        </div>
-                      </div>
-                    )}
-
-                    {searchType === "ARTIST" && (
-                      <div className={styles.optionGroup}>
-                        <span className={styles.optionLabel}>Artist Mode:</span>
-                        <div className={styles.checkboxRow}>
-                          {["CATALOG", "THIS_IS", "RADIO"].map((m) => (
-                            <label key={m} className={styles.checkWrap}>
-                              <input
-                                type="radio"
-                                name="artistMode"
-                                checked={artistMode === m}
-                                onChange={() => setArtistMode(m)}
-                              />
-                              {m.replace("_", " ")}
-                            </label>
-                          ))}
-                        </div>
-
-                        {/* Integrated Follow Toggle */}
-                        <div style={{ marginTop: '12px' }}>
-                          <label className={styles.checkWrap}>
-                            <input
-                              type="checkbox"
-                              checked={followArtist}
-                              onChange={(e) => setFollowArtist(e.target.checked)}
-                            />
-                            <span style={{ color: followArtist ? '#22c55e' : 'inherit' }}>
-                              Follow Artist
-                            </span>
-                          </label>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* Row 3: Skip Probability + Daily Limit */}
-                <div className={styles.formGrid}>
-                  <div className={styles.floatWrap}>
-                    <input
-                      id="skip-prob"
-                      type="number"
-                      min="0" max="1" step="0.01"
-                      className={`${styles.floatInput}${formErrors.skipProbability ? " " + styles.inputError : ""}`}
-                      placeholder=" "
-                      value={skipProbability}
-                      onChange={(e) => setSkipProbability(e.target.value)}
-                    />
-                    <label className={styles.floatLabel} htmlFor="skip-prob">Skip probability (0–1)</label>
-                    {formErrors.skipProbability && <span className={styles.fieldError}>{formErrors.skipProbability}</span>}
-                  </div>
-                  <div className={styles.floatWrap}>
-                    <input
-                      id="daily-limit"
-                      type="number"
-                      min="1"
-                      className={styles.floatInput}
-                      placeholder=" "
-                      value={dailyLimit}
-                      onChange={(e) => setDailyLimit(e.target.value)}
-                    />
-                    <label className={styles.floatLabel} htmlFor="daily-limit">Daily limit (songs)</label>
-                  </div>
+                  )}
                 </div>
 
-                {/* Row 4: Hourly Limit */}
-                <div className={styles.formGrid}>
-                  <div className={styles.floatWrap}>
-                    <input
-                      id="hourly-limit"
-                      type="number"
-                      min="1"
-                      className={styles.floatInput}
-                      placeholder=" "
-                      value={hourlyLimit}
-                      onChange={(e) => setHourlyLimit(e.target.value)}
-                    />
-                    <label className={styles.floatLabel} htmlFor="hourly-limit">Hourly limit (songs)</label>
-                  </div>
-                  <div />
+                <div className={styles.submitRow} style={{ marginTop: '24px' }}>
+                  <button type="submit" className={styles.runBtn}>
+                    {searchType === "CREATE_PLAYLIST" ? "Create Playlist Task" : "Create Search & Play Task"}
+                  </button>
                 </div>
-
-                <button type="submit" className={styles.saveBtn}>
-                  Save task
-                </button>
               </form>
             </div>
           </section>

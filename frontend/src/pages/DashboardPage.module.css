@@ -207,16 +207,42 @@
   color: rgba(255, 255, 255, 0.38);
 }
 
+.headerActions {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+}
+
+.sessionBtn {
+  position: relative;
+  overflow: hidden;
+  height: 44px;
+  padding: 0 22px;
+  border-radius: 14px;
+  border: 1px solid rgba(29, 185, 84, 0.6);
+  background: linear-gradient(165deg, rgba(29, 185, 84, 0.2) 0%, rgba(0, 0, 0, 0.35) 100%);
+  backdrop-filter: blur(10px);
+  color: #b8f5cf;
+  font-size: 0.875rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.22s ease;
+}
+
+.sessionBtn:hover {
+  background: rgba(29, 185, 84, 0.3);
+  box-shadow: 0 0 20px rgba(29, 185, 84, 0.2);
+  transform: translateY(-1px);
+}
+
 .logout {
   position: relative;
   overflow: hidden;
   height: 44px;
   padding: 0 22px;
   border-radius: 14px;
-  border: 1px solid rgba(29, 185, 84, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.15);
   background: linear-gradient(165deg, rgba(255, 255, 255, 0.06) 0%, rgba(0, 0, 0, 0.35) 100%);
-  pointer-events: auto;
-  z-index: 30;
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   color: rgba(255, 255, 255, 0.88);
@@ -224,28 +250,7 @@
   font-weight: 600;
   font-family: inherit;
   cursor: pointer;
-  box-shadow:
-    6px 6px 14px rgba(0, 0, 0, 0.45),
-    -3px -3px 10px rgba(255, 255, 255, 0.02),
-    inset 0 1px 0 rgba(255, 255, 255, 0.06);
-  transition:
-    border-color 0.22s ease,
-    color 0.22s ease,
-    box-shadow 0.22s ease,
-    transform 0.18s ease;
-}
-
-.logout:hover {
-  border-color: rgba(29, 185, 84, 0.55);
-  color: #b8f5cf;
-  box-shadow:
-    0 0 28px rgba(29, 185, 84, 0.25),
-    6px 6px 16px rgba(0, 0, 0, 0.5);
-  transform: translateY(-1px);
-}
-
-.logout:active {
-  transform: translateY(0);
+  transition: all 0.22s ease;
 }
 
 .logout::after {
@@ -378,6 +383,7 @@
   border: 1px solid rgba(255, 255, 255, 0.06);
   background: linear-gradient(145deg, rgba(255, 255, 255, 0.05) 0%, rgba(0, 0, 0, 0.22) 100%);
   box-shadow: 4px 4px 14px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  flex-wrap: wrap;
   transition:
     border-color 0.22s ease,
     box-shadow 0.22s ease,
@@ -502,11 +508,11 @@
 }
 
 .taskActions {
-  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  justify-content: flex-start;
+  align-self: flex-start;
+  margin-left: auto;
   gap: 8px;
 }
 

@@ -50,6 +50,10 @@ from database import (
     update_task,
     upsert_device_binding,
     upsert_device_row,
+    create_session,
+    update_session_status,
+    list_sessions,
+    delete_session,
 )
 from dispatcher import (
     cancel_command_wait,
@@ -71,6 +75,8 @@ from schemas import (
     TaskOut,
     TaskUpdate,
     UserOut,
+    SessionCreate,
+    SessionOut,
 )
 
 if sys.platform == "win32":
@@ -91,6 +97,7 @@ _command_seen_failure: set[str] = set()
 
 _registry_broadcast_task: asyncio.Task | None = None
 _adb_watcher_task: asyncio.Task | None = None
+_session_monitor_task: asyncio.Task | None = None
 
 
 def _adb_autolaunch_enabled() -> bool:
@@ -109,11 +116,31 @@ def _action_type_to_command_type(action_type: str) -> str:
     mapping = {
         "spotify_like": "LIKE_CURRENT_SONG",
         "like_current_song": "LIKE_CURRENT_SONG",
+        "create_playlist": "CREATE_PLAYLIST",
+        "add_playlist_to_library": "ADD_PLAYLIST_TO_LIBRARY"
     }
     at = (action_type or "").strip()
     if at in mapping:
         return mapping[at]
     return at if at else "LIKE_CURRENT_SONG"
+
+
+def _get_refined_command_type(task: dict) -> str:
+    """Translates generic action types into specific bot commands based on search_type."""
+    action_type = task.get("action_type", "")
+    command_type = _action_type_to_command_type(action_type)
+    
+    if action_type == "SEARCH_AND_PLAY":
+        params = task.get("action_params") or {}
+        search_type = params.get("search_type")
+        if search_type == "PLAYLIST":
+            return "PLAY_PLAYLIST"
+        elif search_type == "ALBUM":
+            return "PLAY_ALBUM"
+        elif search_type == "ARTIST":
+            return "PLAY_ARTIST"
+    
+    return command_type
 
 
 async def broadcast_frontends(message: dict) -> None:
@@ -467,6 +494,33 @@ async def replay_command_events(frontend_ws: WebSocket, command_id: str) -> None
         await frontend_ws.send_text(json.dumps(msg))
 
 
+async def print_structured_log(message: dict) -> None:
+    """Print a clean, formatted log line to the server terminal."""
+    event_type = message.get("type", "LOG")
+    cmd_id = message.get("command_id", "GLOBAL")
+    dev_id = message.get("device_id", "UNKNOWN")
+    step = message.get("step_name", "")
+    msg = message.get("message", "")
+    outcome = message.get("outcome", "")
+    reason = message.get("reason_code", "")
+
+    # Resolve friendly label
+    label = _last_known_apk_labels.get(dev_id) or _last_known_device_labels.get(dev_id) or dev_id
+    if len(label) > 15:
+        label = label[:12] + "..."
+
+    timestamp = datetime.now().strftime("%H:%M:%S")
+    
+    if event_type == "STEP_LOG":
+        print(f"[{timestamp}] [STEP] Dev: {label} | Cmd: {cmd_id[:8]} | {step}: {msg}")
+    elif event_type == "COMMAND_DONE":
+        status_tag = f"[{outcome}]" if outcome else "[DONE]"
+        reason_tag = f" (Reason: {reason})" if reason else ""
+        print(f"[{timestamp}] {status_tag} Dev: {label} | Cmd: {cmd_id[:8]}{reason_tag}")
+    elif event_type == "STEP_FAILED":
+        print(f"[{timestamp}] [FAIL] Dev: {label} | Cmd: {cmd_id[:8]} | Reason: {reason}")
+
+
 async def persist_and_broadcast_apk_event(message: dict) -> None:
     command_id = message.get("command_id")
     event_type = message.get("type")
@@ -510,6 +564,13 @@ async def persist_and_broadcast_apk_event(message: dict) -> None:
 
     if event_type == "COMMAND_DONE":
         signal_command_done(command_id)
+
+    # Print structured logs to terminal
+    await print_structured_log(message)
+
+    # Do NOT broadcast technical STEP_LOGs to frontends unless they contain track info
+    if event_type == "STEP_LOG" and not message.get("track_name"):
+        return
 
     await broadcast_frontends(message)
 
@@ -570,6 +631,62 @@ async def adb_autolaunch_watcher() -> None:
         await asyncio.sleep(3.0)
 
 
+async def session_monitor_task() -> None:
+    """Background loop to start/stop scheduled sessions."""
+    while True:
+        try:
+            now = datetime.now(timezone.utc)
+            # 1. Check for sessions that need to start
+            scheduled = await list_sessions(status="scheduled")
+            for sess in scheduled:
+                try:
+                    start_dt = datetime.fromisoformat(sess["start_time"])
+                    if start_dt <= now:
+                        # Start it!
+                        await update_session_status(sess["id"], "running")
+                        task = await get_task(sess["task_id"])
+                        if task:
+                            payload = {
+                                "type": "DISPATCH_COMMAND",
+                                "is_session": True,
+                                "session_id": sess["id"],
+                                "command_id": f"SESS_{sess['id']}_{int(now.timestamp())}",
+                                "end_time_ms": int(datetime.fromisoformat(sess["end_time"]).timestamp() * 1000),
+                                "command_type": _get_refined_command_type(task),
+                                "search_query": task["search_query"],
+                                "action_params": task["action_params"]
+                            }
+                            # Find active WebSocket
+                            ws, _ = await _apk_ws_for_dispatch(sess["device_id"])
+                            if ws:
+                                await ws.send_text(json.dumps(payload))
+                                print(f"[SESSION] Started session {sess['id']} on {sess['device_id']}")
+                            else:
+                                print(f"[SESSION] Failed to start {sess['id']}: Device offline")
+                                await update_session_status(sess["id"], "failed")
+                except Exception as e:
+                    print(f"[SESSION] Error starting {sess['id']}: {e}")
+
+            # 2. Check for sessions that need to stop (safety cleanup)
+            running = await list_sessions(status="running")
+            for sess in running:
+                try:
+                    end_dt = datetime.fromisoformat(sess["end_time"])
+                    if end_dt <= now:
+                        await update_session_status(sess["id"], "completed")
+                        ws, _ = await _apk_ws_for_dispatch(sess["device_id"])
+                        if ws:
+                            await ws.send_text(json.dumps({"type": "STOP_SESSION"}))
+                        print(f"[SESSION] Finished session {sess['id']} (Time limit reached)")
+                except Exception as e:
+                    print(f"[SESSION] Error stopping {sess['id']}: {e}")
+
+        except Exception as e:
+            print(f"[SESSION_MONITOR] Error: {e}")
+        
+        await asyncio.sleep(2)
+
+
 async def _prime_registry_snapshot() -> None:
     """Warm registry cache so /ws/frontend accept does not block on cold list_devices."""
     global _latest_registry_snapshot
@@ -590,6 +707,11 @@ async def lifespan(_: FastAPI):
     else:
         print("[ADB_AUTOLAUNCH] watcher disabled; set ADB_AUTOLAUNCH=1 to enable auto-relaunch")
         _adb_watcher_task = None
+    
+    global _session_monitor_task
+    _session_monitor_task = asyncio.create_task(session_monitor_task())
+    print("[SESSION_MONITOR] Started background loop")
+
     try:
         yield
     finally:
@@ -751,6 +873,65 @@ async def api_delete_task(task_id: int, _user: dict = Depends(get_current_user))
     return {"ok": True}
 
 
+# --- Sessions ---
+
+@app.post("/sessions", response_model=SessionOut)
+async def api_create_session(body: SessionCreate, _user: dict = Depends(get_current_user)) -> SessionOut:
+    # 1. Validate times
+    try:
+        start_dt = datetime.fromisoformat(body.start_time)
+        end_dt = datetime.fromisoformat(body.end_time)
+        if end_dt <= start_dt:
+            raise HTTPException(status_code=400, detail={"reason": "END_TIME_BEFORE_START"})
+    except ValueError:
+        raise HTTPException(status_code=400, detail={"reason": "INVALID_TIME_FORMAT"})
+
+    # 2. Check for conflicts on this device
+    existing = await list_sessions() # In a real app, we'd filter in SQL
+    for sess in existing:
+        if sess["device_id"] == body.device_id and sess["status"] in ("scheduled", "running"):
+            s_start = datetime.fromisoformat(sess["start_time"])
+            s_end = datetime.fromisoformat(sess["end_time"])
+            # Overlap check
+            if (start_dt < s_end) and (end_dt > s_start):
+                raise HTTPException(
+                    status_code=409, 
+                    detail={"reason": "SESSION_CONFLICT", "message": "Another session is already scheduled for this time slot."}
+                )
+
+    row = await create_session(
+        _user["id"],
+        body.task_id,
+        body.device_id,
+        body.start_time,
+        body.end_time
+    )
+    return SessionOut(**row)
+
+
+@app.get("/sessions", response_model=list[SessionOut])
+async def api_list_sessions(status: str | None = None, _user: dict = Depends(get_current_user)) -> list[SessionOut]:
+    rows = await list_sessions(user_id=_user["id"], status=status)
+    return [SessionOut(**r) for r in rows]
+
+
+@app.delete("/sessions/{session_id}")
+async def api_delete_session(session_id: int, _user: dict = Depends(get_current_user)) -> dict:
+    # If running, try to send stop command
+    sess = await list_sessions()
+    target = next((s for s in sess if s["id"] == session_id), None)
+    if target and target["status"] == "running":
+        ws, _ = await _apk_ws_for_dispatch(target["device_id"])
+        if ws:
+            await ws.send_text(json.dumps({"type": "STOP_SESSION"}))
+            await update_session_status(session_id, "cancelled")
+
+    ok = await delete_session(session_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return {"ok": True}
+
+
 @app.get("/api/devices", response_model=list[DeviceOut])
 async def api_devices_db(_user: dict = Depends(get_current_user)) -> list[DeviceOut]:
     rows = await list_devices_db()
@@ -811,15 +992,7 @@ async def send_command(body: SendCommandRequest, _user: dict = Depends(get_curre
 
     command_id = str(uuid.uuid4())
     run_id = str(uuid.uuid4())
-    command_type = _action_type_to_command_type(task.get("action_type", ""))
-    
-    # DYNAMIC TRANSLATION: If it's a search task, refine the command based on search_type
-    if task.get("action_type") == "SEARCH_AND_PLAY":
-        params = task.get("action_params") or {}
-        if params.get("search_type") == "PLAYLIST":
-            command_type = "PLAY_PLAYLIST"
-        else:
-            command_type = "PLAY_ARTIST"
+    command_type = _get_refined_command_type(task)
     ttl_ms = _command_ttl_ms()
     ttl_sec = max(1, ttl_ms // 1000)
     issued_at = datetime.now(timezone.utc).isoformat()
@@ -1099,7 +1272,12 @@ async def device_socket(websocket: WebSocket, device_id: str):
                 "STEP_OK",
                 "STEP_FAILED",
                 "COMMAND_DONE",
+                "STEP_LOG",
+                "SESSION_START",
+                "TRACK_UPDATE",
             ):
+                if "device_id" not in message:
+                    message["device_id"] = resolved_device_id
                 await persist_and_broadcast_apk_event(message)
     except WebSocketDisconnect:
         pass
@@ -1155,6 +1333,25 @@ async def frontend_socket(websocket: WebSocket):
                 await websocket.send_text(
                     json.dumps({"type": "PONG", "id": message.get("id")})
                 )
+                continue
+
+            if message.get("type") == "SESSION_CONTROL":
+                # Forward real-time skip/like/follow to the device
+                target_id = message.get("device_id")
+                if target_id:
+                    ws, _ = await _apk_ws_for_dispatch(target_id)
+                    if ws:
+                        await ws.send_text(json.dumps(message))
+                        print(f"[WS_FRONTEND] Forwarded control {message.get('action')} to {target_id}")
+                continue
+
+            if message.get("type") == "STOP_SESSION":
+                target_id = message.get("device_id")
+                if target_id:
+                    ws, _ = await _apk_ws_for_dispatch(target_id)
+                    if ws:
+                        await ws.send_text(json.dumps({"type": "STOP_SESSION"}))
+                        print(f"[WS_FRONTEND] Sent STOP_SESSION to {target_id}")
                 continue
 
             if message.get("type") != "DISPATCH_COMMAND":

@@ -164,6 +164,25 @@ async def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_runs_task_id ON runs(task_id)
             """
         )
+        await db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                task_id INTEGER NOT NULL,
+                device_id TEXT NOT NULL,
+                start_time TEXT NOT NULL,
+                end_time TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'scheduled',
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        await db.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status)
+            """
+        )
         await db.commit()
 
 
@@ -784,3 +803,68 @@ async def list_run_events(run_id: str) -> list[dict]:
             return out
     except Exception:
         return []
+async def create_session(
+    user_id: int,
+    task_id: int,
+    device_id: str,
+    start_time: str,
+    end_time: str,
+) -> dict:
+    now = datetime.now(timezone.utc).isoformat()
+    async with aiosqlite.connect(DATABASE_URL) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            """
+            INSERT INTO sessions (user_id, task_id, device_id, start_time, end_time, status, created_at)
+            VALUES (?, ?, ?, ?, ?, 'scheduled', ?)
+            """,
+            (user_id, task_id, device_id, start_time, end_time, now),
+        )
+        await db.commit()
+        sid = cur.lastrowid
+        cur2 = await db.execute("SELECT * FROM sessions WHERE id = ?", (sid,))
+        row = await cur2.fetchone()
+        return dict(row) if row else {}
+
+
+async def update_session_status(session_id: int, status: str) -> None:
+    try:
+        async with aiosqlite.connect(DATABASE_URL) as db:
+            await db.execute(
+                "UPDATE sessions SET status = ? WHERE id = ?",
+                (status, session_id),
+            )
+            await db.commit()
+    except Exception:
+        pass
+
+
+async def list_sessions(user_id: int | None = None, status: str | None = None) -> list[dict]:
+    try:
+        async with aiosqlite.connect(DATABASE_URL) as db:
+            db.row_factory = aiosqlite.Row
+            query = "SELECT * FROM sessions WHERE 1=1"
+            params = []
+            if user_id:
+                query += " AND user_id = ?"
+                params.append(user_id)
+            if status:
+                query += " AND status = ?"
+                params.append(status)
+            query += " ORDER BY start_time ASC"
+            
+            cur = await db.execute(query, tuple(params))
+            rows = await cur.fetchall()
+            return [dict(r) for r in rows]
+    except Exception:
+        return []
+
+
+async def delete_session(session_id: int) -> bool:
+    try:
+        async with aiosqlite.connect(DATABASE_URL) as db:
+            cur = await db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            await db.commit()
+            return cur.rowcount > 0
+    except Exception:
+        return False
