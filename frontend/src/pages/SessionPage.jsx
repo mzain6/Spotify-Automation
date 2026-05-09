@@ -19,8 +19,11 @@ export default function SessionPage() {
   const [selectedDevices, setSelectedDevices] = useState([]);
   const [scheduledSessions, setScheduledSessions] = useState([]);
   
-  const [activeSession, setActiveSession] = useState(null); // Mock state for design
+  const [isPaused, setIsPaused] = useState(false);
+  const [followStatus, setFollowStatus] = useState("");
+  const [activeSession, setActiveSession] = useState(null);
   const [currentTrack, setCurrentTrack] = useState({ name: "Not Playing", artist: "Waiting for bot..." });
+  const [isLiked, setIsLiked] = useState(false);
 
   const fetchSessions = useCallback(async () => {
     try {
@@ -53,17 +56,114 @@ export default function SessionPage() {
           setActiveSession(true);
         }
       }
+      if (msg.type === "FOLLOW_UPDATE" || (msg.type === "STEP_LOG" && msg.step_name === "FOLLOW_UPDATE")) {
+        const result = msg.message || "";
+        if (result === "ALREADY_FOLLOWING") {
+          setFollowStatus("Already Following");
+        } else if (result === "FOLLOWED") {
+          setFollowStatus("Followed!");
+        } else {
+          setFollowStatus(result);
+        }
+        setTimeout(() => setFollowStatus(""), 5000);
+      }
+      if (msg.type === "LIKE_UPDATE" || (msg.type === "STEP_LOG" && msg.step_name === "LIKE_UPDATE")) {
+        const result = msg.message || "";
+        if (result === "ALREADY_LIKED") {
+          setFollowStatus("Already Liked");
+        } else if (result === "LIKED") {
+          setFollowStatus("Liked!");
+        } else {
+          setFollowStatus(result);
+        }
+        setTimeout(() => setFollowStatus(""), 5000);
+      }
+      if (msg.type === "SESSION_PAUSED") {
+        setIsPaused(true);
+      }
+      if (msg.type === "SESSION_RESUMED") {
+        setIsPaused(false);
+      }
       if (msg.type === "COMMAND_DONE" || msg.type === "SESSION_DONE") {
         setActiveSession(null);
+        setIsPaused(false);
         setCurrentTrack({ name: "Not Playing", artist: "Session Finished" });
       }
+      if (msg.type === "TRACK_UPDATE" || (msg.type === "STEP_LOG" && msg.step_name === "TRACK_UPDATE")) {
+        const message = msg.message || "";
+        let trackInfo = message;
+        let likedFlag = false;
+
+        if (message.includes("|")) {
+          const parts = message.split("|");
+          trackInfo = parts[0];
+          // Look for any part that contains "isLiked=" or "LIKED="
+          const likePart = parts.find(p => p.toLowerCase().includes("liked="));
+          if (likePart) {
+            likedFlag = likePart.toLowerCase().includes("true");
+          }
+        }
+        
+        const [name, artist] = trackInfo.split(" - ");
+        setCurrentTrack({ name: name || "Unknown", artist: artist || "" });
+        setIsLiked(likedFlag);
+
+        // Clear follow status after track change
+        if (trackInfo !== currentTrack.name + " - " + currentTrack.artist) {
+            setFollowStatus("");
+        }
+      }
     });
+
+    const checkActiveSession = async () => {
+      try {
+        const res = await api.get("/api/sessions/active");
+        if (res.data.active) {
+          const { session, task } = res.data;
+          setActiveSession(true);
+          setSearchType(task.action_params.search_type);
+          
+          if (res.data.last_track) {
+            const trackParts = res.data.last_track.split(" - ");
+            setCurrentTrack({
+              name: trackParts[0],
+              artist: trackParts[1] || "Spotify Bot",
+              status: "LIVE"
+            });
+            setIsLiked(res.data.is_liked);
+          } else {
+            // Set an initial state for the track while we wait for the next WS update
+            setCurrentTrack({ 
+              name: task.search_query, 
+              artist: "Resuming Session...",
+              status: "RESUMING" 
+            });
+          }
+        }
+      } catch (err) {
+        console.error("Failed to check active session", err);
+      }
+    };
+
+    checkActiveSession();
 
     return () => {
       unsubscribe();
       disconnectFrontendSocket();
     };
   }, []);
+
+  const handlePause = () => {
+    const devId = selectedDevices[0];
+    if (!devId) return;
+    sendWs({ type: "SESSION_CONTROL", action: "PAUSE", device_id: devId });
+  };
+
+  const handleResume = () => {
+    const devId = selectedDevices[0];
+    if (!devId) return;
+    sendWs({ type: "SESSION_CONTROL", action: "RESUME", device_id: devId });
+  };
 
   const handleSchedule = async (e) => {
     e.preventDefault();
@@ -169,9 +269,16 @@ export default function SessionPage() {
     }
   };
 
-  const handleDeleteSession = async (id) => {
+  const handleDeleteSession = async (session) => {
     try {
-      await api.delete(`/sessions/${id}`);
+      // If the session is currently running, send a stop command first
+      if (session.status === 'running') {
+        const devId = session.device_id;
+        if (devId) {
+          sendWs({ type: "STOP_SESSION", device_id: devId });
+        }
+      }
+      await api.delete(`/sessions/${session.id}`);
       fetchSessions();
     } catch (e) {
       console.error("Delete failed", e);
@@ -189,8 +296,8 @@ export default function SessionPage() {
       <div className={styles.inner}>
         <header className={styles.header}>
           <div>
-            <button className={styles.backBtn} onClick={() => navigate("/dashboard")}>← Dashboard</button>
-            <h1 className={styles.title}>Session Management</h1>
+            <button className={styles.backBtn} onClick={() => navigate("/dashboard")}>← DASHBOARD</button>
+            <h1 className={styles.title}>SESSION <span>MANAGEMENT</span></h1>
           </div>
         </header>
 
@@ -207,10 +314,10 @@ export default function SessionPage() {
 
           {/* Card 1: Scheduler */}
           <section className={styles.card}>
-            <h2 className={styles.cardTitle}>Schedule New Session</h2>
-            <form onSubmit={handleSchedule}>
+            <h2 className={styles.cardTitle}>SCHEDULE NEW SESSION</h2>
+            <form onSubmit={handleSchedule} className={styles.formSection}>
               <div className={styles.formGroup}>
-                <label className={styles.label}>Task Name</label>
+                <label className={styles.label}>TASK NAME</label>
                 <input 
                   className={styles.input} 
                   placeholder="e.g. Daily Artist Play" 
@@ -220,7 +327,7 @@ export default function SessionPage() {
               </div>
 
               <div className={styles.formGroup}>
-                <label className={styles.label}>Search Query</label>
+                <label className={styles.label}>SEARCH QUERY</label>
                 <input 
                   className={styles.input} 
                   placeholder="Artist, Album or Playlist name" 
@@ -229,42 +336,46 @@ export default function SessionPage() {
                 />
               </div>
 
-              <label className={styles.label}>Entity Selection</label>
-              <div className={styles.optionGroup}>
-                {["SONG", "ARTIST", "PLAYLIST", "ALBUM", "CREATE_PLAYLIST"].map((t) => (
-                  <div 
-                    key={t} 
-                    className={`${styles.radioBtn} ${searchType === t ? styles.active : ""}`}
-                    onClick={() => setSearchType(t)}
-                  >
-                    {t === "CREATE_PLAYLIST" ? "CREATE PLAYLIST" : t}
-                  </div>
-                ))}
+              <div className={styles.formGroup}>
+                <label className={styles.label}>ENTITY SELECTION</label>
+                <div className={styles.optionGroup}>
+                  {["SONG", "ARTIST", "PLAYLIST", "ALBUM"].map((t) => (
+                    <button 
+                      type="button"
+                      key={t} 
+                      className={`${styles.pill} ${searchType === t ? styles.active : ""}`}
+                      onClick={() => setSearchType(t)}
+                    >
+                      {t}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               {/* Dynamic Artist Modes */}
               {searchType === "ARTIST" && (
                 <div className={styles.subOptions}>
-                  <label className={styles.label}>Artist Mode</label>
+                  <label className={styles.label}>ARTIST MODE</label>
                   <div className={styles.optionGroup}>
                     {["CATALOG", "THIS_IS", "RADIO"].map((m) => (
-                      <div 
+                      <button 
+                        type="button"
                         key={m} 
-                        className={`${styles.radioBtn} ${artistMode === m ? styles.active : ""}`}
+                        className={`${styles.pill} ${artistMode === m ? styles.active : ""}`}
                         onClick={() => setArtistMode(m)}
                       >
                         {m.replace("_", " ")}
-                      </div>
+                      </button>
                     ))}
                   </div>
-                  <div style={{ marginTop: '12px' }}>
+                  <div style={{ marginTop: '16px' }}>
                     <label className={styles.checkWrap}>
                       <input 
                         type="checkbox" 
                         checked={followArtist}
                         onChange={(e) => setFollowArtist(e.target.checked)}
                       />
-                      Follow Artist
+                      FOLLOW ARTIST
                     </label>
                   </div>
                 </div>
@@ -272,7 +383,7 @@ export default function SessionPage() {
 
               <div className={styles.timeRow}>
                 <div className={styles.formGroup}>
-                  <label className={styles.label}>Start Time</label>
+                  <label className={styles.label}>START TIME</label>
                   <input 
                     type="time" 
                     className={styles.input} 
@@ -281,7 +392,7 @@ export default function SessionPage() {
                   />
                 </div>
                 <div className={styles.formGroup}>
-                  <label className={styles.label}>End Time</label>
+                  <label className={styles.label}>END TIME</label>
                   <input 
                     type="time" 
                     className={styles.input} 
@@ -291,91 +402,105 @@ export default function SessionPage() {
                 </div>
               </div>
 
-              <button type="submit" className={styles.submitBtn}>Schedule Session</button>
+              <button type="submit" className={styles.submitBtn}>SCHEDULE SESSION</button>
             </form>
           </section>
 
           {/* Card 2: Live Monitor */}
-          <section className={`${styles.card} ${activeSession ? styles.liveCard : ""}`}>
+          <section className={`${styles.card} ${styles.monitorCard}`}>
             <h2 className={styles.cardTitle}>
-              {activeSession && <div className={styles.pulse} />}
-              {activeSession ? "Active Session Monitor" : "Live Monitor (Idle)"}
+              {activeSession && <div className={styles.devicePulse} />}
+              {activeSession ? "ACTIVE SESSION MONITOR" : "LIVE MONITOR (IDLE)"}
             </h2>
 
-            <div className={styles.nowPlaying}>
-              <div className={styles.trackName}>
-                {currentTrack.status}{currentTrack.name}
+            {!activeSession ? (
+              <div className={styles.idleState}>
+                <div className={styles.equalizer}>
+                  <div className={styles.bar}></div>
+                  <div className={styles.bar}></div>
+                  <div className={styles.bar}></div>
+                </div>
+                <p style={{ color: "rgba(255,255,255,0.2)", fontSize: "0.9rem", fontWeight: 700 }}>
+                  WAITING FOR SESSION...
+                </p>
               </div>
-              <div className={styles.artistName}>{currentTrack.artist}</div>
-            </div>
+            ) : (
+              <div className={styles.nowPlaying}>
+                <div className={styles.trackHeader}>
+                  <h2 className={styles.trackName}>
+                    {currentTrack.name}
+                  </h2>
+                </div>
+                <p className={styles.artistName}>{currentTrack.artist}</p>
 
-            {activeSession && (
-              <div className={styles.controls}>
-                <button 
-                  className={styles.controlBtn} 
-                  onClick={handleSkip}
-                  disabled={!activeSession}
-                >
-                  Skip
-                </button>
-                <button 
-                  className={`${styles.controlBtn} ${styles.likeBtn}`} 
-                  onClick={handleLike}
-                  disabled={!activeSession}
-                >
-                  Like
-                </button>
-                {searchType === "PLAYLIST" && (
-                  <button 
-                    className={`${styles.controlBtn} ${styles.addBtn}`} 
-                    onClick={handleAddPlaylist}
-                    disabled={!activeSession}
-                  >
-                    Add Playlist
-                  </button>
-                )}
-                <button 
-                  className={styles.followBtn} 
-                  onClick={handleFollow}
-                  disabled={!activeSession}
-                >
-                  Follow
-                </button>
-                <button 
-                  className={`${styles.controlBtn} ${styles.stopBtn}`} 
-                  onClick={handleStop}
-                  disabled={!activeSession}
-                >
-                  Stop
-                </button>
+                <div className={styles.controls}>
+                  {searchType !== "SONG" && (
+                    <button className={styles.pill} onClick={handleSkip}>SKIP</button>
+                  )}
+                  <button className={`${styles.pill} ${styles.active}`} onClick={handleLike}>LIKE</button>
+                  
+                  {!isPaused ? (
+                    <button className={styles.pill} onClick={handlePause}>PAUSE</button>
+                  ) : (
+                    <button className={styles.pill} onClick={handleResume}>PLAY</button>
+                  )}
+
+                  {searchType === "PLAYLIST" && (
+                    <button className={styles.pill} onClick={handleAddPlaylist}>+ LIBRARY</button>
+                  )}
+                  
+                  {searchType === "ARTIST" && (
+                    <button className={styles.pill} onClick={handleFollow}>FOLLOW</button>
+                  )}
+                </div>
+
+                <div className={styles.detailedStatusArea}>
+                  {isLiked && !followStatus && (
+                    <div className={styles.likeResultText}>
+                      <span className={styles.statusLabel}>ALREADY LIKED:</span> {currentTrack.name}
+                    </div>
+                  )}
+                  {followStatus && followStatus.includes("Liked") && (
+                    <div className={styles.likeResultText}>
+                      <span className={styles.statusLabel}>LIKED:</span> {currentTrack.name}
+                    </div>
+                  )}
+                  {followStatus && followStatus.includes("Follow") && (
+                    <div className={styles.likeResultText}>
+                      <span className={styles.statusLabel}>STATUS:</span> {followStatus}
+                    </div>
+                  )}
+                </div>
               </div>
-            )}
-
-            {!activeSession && (
-              <p style={{ textAlign: "center", color: "rgba(255,255,255,0.3)", marginTop: "40px" }}>
-                No active session running on this device.
-              </p>
             )}
           </section>
         </div>
 
-        {/* New Section: Scheduled Sessions */}
+        {/* Scheduled Sessions List */}
         <section className={styles.scheduledSection}>
-          <h2 className={styles.cardTitle}>Scheduled Sessions</h2>
+          <h2 className={styles.cardTitle}>SCHEDULED SESSIONS</h2>
           <div className={styles.sessionList}>
             {scheduledSessions.length === 0 ? (
-              <div className={styles.emptySessions}>No upcoming sessions found.</div>
+              <div className={styles.emptySessions}>
+                <div className={styles.emptyIcon}>📅</div>
+                <span>NO SESSIONS SCHEDULED YET</span>
+              </div>
             ) : (
               scheduledSessions.map(s => (
                 <div key={s.id} className={styles.sessionItem}>
-                  <div className={styles.sessionInfo}>
+                  <div className={styles.sessMainInfo}>
                     <span className={styles.sessName}>Session #{s.id}</span>
-                    <span className={styles.sessDevice}>{s.device_id}</span>
-                    <span className={styles.sessTime}>{new Date(s.start_time).toLocaleTimeString()} - {new Date(s.end_time).toLocaleTimeString()}</span>
+                    <div className={styles.sessMeta}>
+                      <span className={styles.sessType}>{s.status === 'running' ? 'Active' : 'Scheduled'}</span>
+                      <span className={styles.sessTime}>
+                        {new Date(s.start_time).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})} - 
+                        {new Date(s.end_time).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
+                      </span>
+                    </div>
                   </div>
-                  <div className={styles.sessionStatus}>
-                    <span className={`${styles.statusBadge} ${styles[s.status]}`}>{s.status}</span>
-                    <button onClick={() => handleDeleteSession(s.id)} className={styles.delBtn}>Remove</button>
+                  <div className={styles.sessActions}>
+                    <span className={`${styles.statusChip} ${styles[s.status]}`}>{s.status}</span>
+                    <button onClick={() => handleDeleteSession(s)} className={styles.delBtn}>REMOVE</button>
                   </div>
                 </div>
               ))

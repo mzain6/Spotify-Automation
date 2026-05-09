@@ -174,10 +174,22 @@ async def init_db() -> None:
                 start_time TEXT NOT NULL,
                 end_time TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'scheduled',
+                last_track TEXT,
+                is_liked INTEGER DEFAULT 0,
                 created_at TEXT NOT NULL
             )
             """
         )
+        # Migration: add last_track and is_liked columns if table existed
+        try:
+            await db.execute("ALTER TABLE sessions ADD COLUMN last_track TEXT")
+        except Exception:
+            pass
+        try:
+            await db.execute("ALTER TABLE sessions ADD COLUMN is_liked INTEGER DEFAULT 0")
+        except Exception:
+            pass
+
         await db.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_sessions_status ON sessions(status)
@@ -837,6 +849,24 @@ async def update_session_status(session_id: int, status: str) -> None:
             await db.commit()
     except Exception:
         pass
+
+
+async def update_session_track(device_id: str, track_name: str, is_liked: bool) -> None:
+    """Updates the last_track for the currently running session on this device."""
+    try:
+        async with aiosqlite.connect(DATABASE_URL) as db:
+            # We target the most recently started 'running' session for this device
+            await db.execute(
+                """
+                UPDATE sessions 
+                SET last_track = ?, is_liked = ? 
+                WHERE device_id = ? AND status = 'running'
+                """,
+                (track_name, 1 if is_liked else 0, device_id),
+            )
+            await db.commit()
+    except Exception as e:
+        print(f"Failed to update session track: {e}")
 
 
 async def list_sessions(user_id: int | None = None, status: str | None = None) -> list[dict]:

@@ -52,6 +52,7 @@ from database import (
     upsert_device_row,
     create_session,
     update_session_status,
+    update_session_track,
     list_sessions,
     delete_session,
 )
@@ -568,9 +569,22 @@ async def persist_and_broadcast_apk_event(message: dict) -> None:
     # Print structured logs to terminal
     await print_structured_log(message)
 
-    # Do NOT broadcast technical STEP_LOGs to frontends unless they contain track info
-    if event_type == "STEP_LOG" and not message.get("track_name"):
-        return
+    # Do NOT broadcast technical STEP_LOGs to frontends unless they contain track/like info
+    if event_type == "STEP_LOG":
+        step_name = message.get("step_name", "")
+        # Save track updates to session for persistence on reload
+        if "TRACK_UPDATE" in step_name:
+            payload_str = message.get("message", "")
+            if "|" in payload_str:
+                parts = payload_str.split("|")
+                track_name = parts[0]
+                is_liked = "isliked=true" in payload_str.lower()
+                dev_id = message.get("device_id")
+                if dev_id:
+                    await update_session_track(dev_id, track_name, is_liked)
+
+        if "TRACK_UPDATE" not in step_name and "LIKE_UPDATE" not in step_name and not message.get("track_name"):
+            return
 
     await broadcast_frontends(message)
 
@@ -649,6 +663,7 @@ async def session_monitor_task() -> None:
                             payload = {
                                 "type": "DISPATCH_COMMAND",
                                 "is_session": True,
+                                "device_id": sess["device_id"],
                                 "session_id": sess["id"],
                                 "command_id": f"SESS_{sess['id']}_{int(now.timestamp())}",
                                 "end_time_ms": int(datetime.fromisoformat(sess["end_time"]).timestamp() * 1000),
@@ -874,6 +889,29 @@ async def api_delete_task(task_id: int, _user: dict = Depends(get_current_user))
 
 
 # --- Sessions ---
+
+@app.get("/api/sessions/active")
+async def get_active_session(user: dict = Depends(get_current_user)):
+    """Finds the currently running session and its latest track update."""
+    active_sessions = await list_sessions(user_id=user["id"], status="running")
+    if not active_sessions:
+        return {"active": False}
+    
+    session = active_sessions[0]
+    task = await get_task(session["task_id"])
+    
+    # Try to find the latest track update for this session's command
+    # We need the command_id. We'll look for the latest dispatch for this session.
+    # For now, let's just return the session and task info.
+    
+    return {
+        "active": True,
+        "session": session,
+        "task": task,
+        "last_track": session.get("last_track"),
+        "is_liked": bool(session.get("is_liked"))
+    }
+
 
 @app.post("/sessions", response_model=SessionOut)
 async def api_create_session(body: SessionCreate, _user: dict = Depends(get_current_user)) -> SessionOut:
@@ -1298,11 +1336,27 @@ async def device_socket(websocket: WebSocket, device_id: str):
 async def frontend_socket(websocket: WebSocket):
     await websocket.accept()
     try:
-        await get_user_from_ws_token(websocket.query_params.get("token"))
+        user = await get_user_from_ws_token(websocket.query_params.get("token"))
     except HTTPException:
         await websocket.close(code=1008, reason="UNAUTHORIZED")
         return
     frontend_clients.add(websocket)
+    
+    # 3. PROACTIVE PUSH: Send current track info for any active sessions immediately
+    try:
+        active_sessions = await list_sessions(user_id=user["id"], status="running")
+        for sess in active_sessions:
+            if sess.get("last_track"):
+                track_msg = {
+                    "type": "STEP_LOG",
+                    "step_name": "TRACK_UPDATE",
+                    "device_id": sess["device_id"],
+                    "message": f"{sess['last_track']}|isLiked={'true' if sess.get('is_liked') else 'false'}"
+                }
+                await websocket.send_text(json.dumps(track_msg))
+    except Exception as e:
+        print(f"[WS_FRONTEND] Failed to push initial state: {e}")
+
     await websocket.send_text(
         json.dumps(
             {"type": "DEVICE_REGISTRY", "devices": list(_latest_registry_snapshot)}

@@ -2,10 +2,14 @@ package com.spotifyautomation.bot;
 
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.util.Log;
+import android.util.DisplayMetrics;
 import android.content.Context;
 import android.content.Intent;
 import android.app.ActivityManager;
 import android.os.SystemClock;
+import android.graphics.Path;
+import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.GestureDescription;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -17,6 +21,47 @@ import java.util.concurrent.TimeUnit;
  */
 public class SpotifyNavigator {
     private static final String TAG = "SpotifyBot";
+
+    /**
+     * Detects if the Now Playing screen is currently covering the UI.
+     */
+    public static boolean isNowPlayingVisible(AccessibilityService service) {
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        if (root == null) return false;
+        
+        // Check for multiple indicators of the full-screen player
+        boolean hasCollapse = !root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/collapse_button").isEmpty();
+        boolean hasNowPlayingPlay = !root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/nowplaying_elements_playpause_button").isEmpty();
+        boolean hasProgressBar = !root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/progress_bar").isEmpty();
+        
+        return hasCollapse || (hasNowPlayingPlay && hasProgressBar);
+    }
+
+    /**
+     * Logic to perform a physical swipe down gesture to collapse full-screen elements.
+     */
+    public static void swipeDown(AccessibilityService service) {
+        DisplayMetrics displayMetrics = service.getResources().getDisplayMetrics();
+        int height = displayMetrics.heightPixels;
+        int width = displayMetrics.widthPixels;
+
+        Path swipePath = new Path();
+        // Start at 20% height (top) and move to 80% (bottom)
+        swipePath.moveTo(width / 2f, height * 0.2f); 
+        swipePath.lineTo(width / 2f, height * 0.8f); 
+
+        GestureDescription.Builder builder = new GestureDescription.Builder();
+        builder.addStroke(new GestureDescription.StrokeDescription(swipePath, 0, 400));
+        
+        Log.i(TAG, "[GESTURE] Dispatched swipe down from (" + (width/2) + "," + (int)(height*0.2) + ") to (" + (width/2) + "," + (int)(height*0.8) + ")");
+        service.dispatchGesture(builder.build(), null, null);
+        
+        // Give the animation time to finish
+        SystemClock.sleep(800); 
+    }
+    public static final String ID_HEART_BUTTON = "com.spotify.music:id/heart_button";
+    public static final String ID_NPB_HEART_BUTTON = "com.spotify.music:id/now_playing_bar_heart_button";
+
     private static final String SPOTIFY_PACKAGE = "com.spotify.music";
 
     public static final String ID_SEARCH_TAB = "com.spotify.music:id/search_tab";
@@ -178,6 +223,17 @@ public class SpotifyNavigator {
             Log.e(TAG, "[NAV] Error checking foreground status: " + e.getMessage());
         }
         return false;
+    }
+
+    /**
+     * Launches Spotify without forcing any specific tab.
+     */
+    public static void launchSpotify(Context context) {
+        Intent launchIntent = context.getPackageManager().getLaunchIntentForPackage(SPOTIFY_PACKAGE);
+        if (launchIntent != null) {
+            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(launchIntent);
+        }
     }
 
     public static void forceStopSpotify(Context context) {
@@ -503,17 +559,22 @@ public class SpotifyNavigator {
     }
 
     public static boolean performClick(AccessibilityNodeInfo node) {
-        if (node == null)
-            return false;
+        if (node == null) return false;
 
         String nodeInfo = "ID=" + node.getViewIdResourceName() + ", Class=" + node.getClassName();
 
-        // 1. DEEP CLICK FIRST: If the node itself is clickable, click it!
-        if (node.isClickable()) {
-            if (node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                Log.i(TAG, "[NAV] Successfully clicked target node: " + nodeInfo);
-                return true;
+        // 1. ANCESTOR CLIMB: Climb up to 5 levels to find a clickable box
+        AccessibilityNodeInfo current = node;
+        int depth = 0;
+        while (current != null && depth < 5) {
+            if (current.isClickable()) {
+                if (current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    Log.i(TAG, "[NAV] Clicked node (Depth " + depth + "): " + nodeInfo);
+                    return true;
+                }
             }
+            current = current.getParent();
+            depth++;
         }
 
         // 2. CHILD CLICK: If children are clickable, try them
@@ -522,17 +583,7 @@ public class SpotifyNavigator {
             return true;
         }
 
-        // 3. CAREFUL PARENT CLICK: Only go up ONE level
-        // (Prevents clicking the whole header/screen)
-        AccessibilityNodeInfo parent = node.getParent();
-        if (parent != null && parent.isClickable()) {
-            if (parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-                Log.i(TAG, "[NAV] Successfully clicked immediate parent of: " + nodeInfo);
-                return true;
-            }
-        }
-
-        Log.w(TAG, "[NAV] Failed to click node: " + nodeInfo);
+        Log.w(TAG, "[NAV] Failed to click node hierarchy: " + nodeInfo);
         return false;
     }
 
@@ -845,12 +896,18 @@ public class SpotifyNavigator {
             List<AccessibilityNodeInfo> playBtns = root.findAccessibilityNodeInfosByViewId(id);
             if (!playBtns.isEmpty()) {
                 for (AccessibilityNodeInfo btn : playBtns) {
+                    CharSequence descRaw = btn.getContentDescription();
+                    String desc = (descRaw != null) ? descRaw.toString().toLowerCase() : "";
+
+                    // SMART CHECK: If it says 'pause', it's already playing. Don't click!
+                    if (desc.contains("pause")) {
+                        Log.i(TAG, "[NAV] Playlist already playing (detected 'pause' state). Skipping click.");
+                        return true; // Consider it a success
+                    }
+
                     // Specific check for 'Play playlist' description on Radio pages
-                    String desc = btn.getContentDescription() != null
-                            ? btn.getContentDescription().toString().toLowerCase()
-                            : "";
-                    if (desc.equals("play playlist")) {
-                        Log.i(TAG, "[NAV] Found 'Play playlist' on Radio page. Clicking...");
+                    if (desc.equals("play playlist") || desc.contains("shuffle play")) {
+                        Log.i(TAG, "[NAV] Found play trigger (" + desc + "). Clicking...");
                         return performClick(btn);
                     }
 
@@ -1131,58 +1188,196 @@ public class SpotifyNavigator {
         }
     }
 
+    /**
+     * Pauses the current track. Works from Now Playing or Mini Player.
+     */
+    public static void pauseTrack(SpotifyAccessibilityService service) {
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        if (root == null) return;
+        
+        // Use all known play/pause IDs (full player and mini player)
+        String[] playbackIds = {
+            "com.spotify.music:id/nowplaying_elements_playpause_button", // Full Player
+            "com.spotify.music:id/button_play_and_pause",               // Mini Player
+            "com.spotify.music:id/play_pause_button"                    // Alternate
+        };
+
+        for (String id : playbackIds) {
+            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
+            if (!nodes.isEmpty()) {
+                if (performClick(nodes.get(0))) {
+                    Log.i(TAG, "[NAV] Toggled playback via ID: " + id);
+                    return;
+                }
+            }
+        }
+        Log.w(TAG, "[NAV] Could not find any playback toggle button on screen");
+    }
+
+    /**
+     * Resumes playback.
+     */
+    public static void playTrack(SpotifyAccessibilityService service) {
+        pauseTrack(service); // Toggles the same button
+    }
+
+    /**
+     * Ensures the full Now Playing screen is open.
+     */
+    public static boolean expandNowPlaying(SpotifyAccessibilityService service) {
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        if (root == null) return false;
+
+        if (detectCurrentScreen(root) == Screen.NOW_PLAYING_FULL) return true;
+
+        Log.i(TAG, "[NAV] Attempting to expand player...");
+        String[] triggers = {
+            "com.spotify.music:id/now_playing_view_container", // Artist/Playlist trigger
+            "com.spotify.music:id/encore_list_row_content_root", // User suggested ID
+            "com.spotify.music:id/now_playing_bar_layout" // Standard mini player
+        };
+
+        for (String id : triggers) {
+            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
+            if (!nodes.isEmpty()) {
+                AccessibilityNodeInfo target = (id.contains("encore_list_row") && nodes.size() > 3) ? nodes.get(3) : nodes.get(0);
+                if (performClick(target)) {
+                    SystemClock.sleep(1000);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public static void skipTrack(SpotifyAccessibilityService service) {
-        Log.i(TAG, "[NAV] Attempting to skip track...");
-        AccessibilityNodeInfo root = service.getRootInActiveWindow();
-        if (root == null) return;
+        Log.i(TAG, "[NAV] Attempting to skip track via deep player navigation...");
         
-        String[] skipIds = {
-            "com.spotify.music:id/button_skip_next",
-            "com.spotify.music:id/skip_next"
-        };
-        
-        for (String id : skipIds) {
-            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
-            for (AccessibilityNodeInfo node : nodes) {
-                if (node.isClickable() && node.isEnabled()) {
-                    node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-                    Log.i(TAG, "[NAV] Clicked skip button by ID: " + id);
+        // 1. Ensure Player is expanded
+        if (expandNowPlaying(service)) {
+            AccessibilityNodeInfo root = service.getRootInActiveWindow();
+            if (root == null) return;
+
+            // 2. Search for Next button in playback controls container
+            List<AccessibilityNodeInfo> containers = root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/playback_controls_container");
+            if (!containers.isEmpty()) {
+                AccessibilityNodeInfo nextBtn = findByContentDescription(containers.get(0), "Next");
+                if (nextBtn != null && performClick(nextBtn)) {
+                    Log.i(TAG, "[NAV] Skipped track via container Next button");
                     return;
                 }
             }
+
+            // 3. Last fallback: Global search for Next button
+            AccessibilityNodeInfo globalNext = findByContentDescription(root, "Next");
+            if (globalNext != null && performClick(globalNext)) {
+                Log.i(TAG, "[NAV] Skipped track via global Next button");
+            }
         }
-        findAndClickByTextRecursive(root, "Next", true);
     }
 
-    public static void findAndClickLike(SpotifyAccessibilityService service) {
+    public static String findAndClickLike(SpotifyAccessibilityService service) {
         Log.i(TAG, "[NAV] Attempting to like current track...");
-        AccessibilityNodeInfo root = service.getRootInActiveWindow();
-        if (root == null) return;
+        
+        // 1. Ensure Player is expanded for precision Like
+        if (expandNowPlaying(service)) {
+            AccessibilityNodeInfo root = service.getRootInActiveWindow();
+            if (root == null) return "FAILED";
 
-        String[] likeIds = {
-            "com.spotify.music:id/button_add",
-            "com.spotify.music:id/button_heart",
-            "com.spotify.music:id/heart_button"
-        };
+            if (isCurrentTrackLiked(service)) {
+                Log.i(TAG, "[NAV] Track already liked.");
+                return "ALREADY_LIKED";
+            }
 
-        for (String id : likeIds) {
-            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
-            for (AccessibilityNodeInfo node : nodes) {
-                if (node.isClickable() && node.isEnabled()) {
-                    node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-                    Log.i(TAG, "[NAV] Clicked like button by ID: " + id);
-                    return;
+            // 2. Targeted click inside feedback_buttons_container
+            List<AccessibilityNodeInfo> containers = root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/feedback_buttons_container");
+            if (!containers.isEmpty()) {
+                // Check for "Add item" description first (user's precise path)
+                AccessibilityNodeInfo heart = findByContentDescription(containers.get(0), "Add item");
+                if (heart != null && performClick(heart)) {
+                    Log.i(TAG, "[NAV] Clicked 'Add item' button inside container");
+                    return "LIKED";
+                }
+
+                // Find heart/add button inside the container (fallback IDs)
+                String[] likeIds = {"com.spotify.music:id/button_add", "com.spotify.music:id/button_heart", "com.spotify.music:id/heart_button"};
+                for (String id : likeIds) {
+                    List<AccessibilityNodeInfo> nodes = containers.get(0).findAccessibilityNodeInfosByViewId(id);
+                    if (!nodes.isEmpty() && performClick(nodes.get(0))) {
+                        Log.i(TAG, "[NAV] Clicked like button inside container: " + id);
+                        return "LIKED";
+                    }
+                }
+            }
+
+            // 3. Fallback to global search
+            String[] fallbackIds = {"com.spotify.music:id/button_add", "com.spotify.music:id/button_heart", "com.spotify.music:id/heart_button"};
+            for (String id : fallbackIds) {
+                List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
+                if (!nodes.isEmpty() && performClick(nodes.get(0))) {
+                    Log.i(TAG, "[NAV] Clicked like button via global fallback: " + id);
+                    return "LIKED";
                 }
             }
         }
+        return "FAILED";
     }
 
-    public static void clickFollowOnArtistPage(SpotifyAccessibilityService service) {
-        Log.i(TAG, "[NAV] Attempting to follow artist...");
+    /**
+     * Checks if the artist is already followed.
+     */
+    public static boolean isArtistFollowed(SpotifyAccessibilityService service) {
         AccessibilityNodeInfo root = service.getRootInActiveWindow();
-        if (root == null) return;
-        findAndClickByTextRecursive(root, "FOLLOW", false);
+        if (root == null) return false;
+        
+        // Following buttons usually have text "FOLLOWING" or "Following"
+        return findNodeByTextRecursive(root, "FOLLOWING") != null;
     }
+
+    /**
+     * Tries to click the Follow button. Collapses player first if needed.
+     */
+    public static String clickFollowOnArtistPage(SpotifyAccessibilityService service) {
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        if (root == null) return "FAILED";
+
+        // 1. Collapse player if we are in Now Playing (to see Artist page)
+        if (detectCurrentScreen(root) == Screen.NOW_PLAYING_FULL) {
+            Log.i(TAG, "[NAV] Collapsing player for Follow...");
+            List<AccessibilityNodeInfo> headers = root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/player_overlay_header");
+            if (!headers.isEmpty()) {
+                // Try clicking the header itself or its first child
+                if (!performClick(headers.get(0))) {
+                    clickFirstClickableChild(headers.get(0));
+                }
+                SystemClock.sleep(1000);
+                root = service.getRootInActiveWindow();
+            }
+        }
+
+        if (isArtistFollowed(service)) {
+            return "ALREADY_FOLLOWING";
+        }
+
+        if (findAndClickByTextRecursive(root, "FOLLOW", false)) {
+            return "FOLLOWED";
+        }
+        return "FAILED";
+    }
+
+    public static boolean clickCreateTab(SpotifyAccessibilityService service) {
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        if (root == null) return false;
+
+        // More fuzzy search: look for any node containing "Create" in description/text
+        AccessibilityNodeInfo tab = findNodeByTextRecursive(root, "Create");
+        if (tab != null && performClick(tab)) {
+            Log.i("SpotifyBot", "[NAV] Navigated via Create tab (Fuzzy)");
+            return true;
+        }
+        return false;
+    }
+
     /**
      * Navigates to the "Your Library" tab at the bottom.
      */
@@ -1193,19 +1388,18 @@ public class SpotifyNavigator {
         // 1. Surgical Discovery: Search inside the navigation bar first
         List<AccessibilityNodeInfo> navBars = root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/navigation_bar");
         if (!navBars.isEmpty()) {
-            AccessibilityNodeInfo tab = findByContentDescription(navBars.get(0), "Your Library, Tab 3 of 4");
+            // Find any child that has "Library" in content description
+            AccessibilityNodeInfo tab = findNodeByTextRecursive(navBars.get(0), "Library");
             if (tab != null && performClick(tab)) {
-                Log.i("SpotifyBot", "[NAV] Navigated to Your Library via precise nav bar target");
+                Log.i("SpotifyBot", "[NAV] Navigated to Library via precise nav bar container");
                 return true;
             }
         }
 
-        // 2. Fallback: Search globally by text/desc
-        AccessibilityNodeInfo fallback = findByContentDescription(root, "Your Library, Tab 3 of 4");
-        if (fallback == null) fallback = findNodeByTextRecursive(root, "Your Library");
-        
+        // 2. Fallback: Search globally for "Library"
+        AccessibilityNodeInfo fallback = findNodeByTextRecursive(root, "Library");
         if (fallback != null && performClick(fallback)) {
-            Log.i("SpotifyBot", "[NAV] Navigated to Your Library via fallback");
+            Log.i("SpotifyBot", "[NAV] Navigated to Library via global fallback");
             return true;
         }
         return false;
@@ -1228,23 +1422,86 @@ public class SpotifyNavigator {
     }
 
     public static boolean clickCreatePlaylistOption(SpotifyAccessibilityService service) {
-        return findAndClickByTextRecursive(service.getRootInActiveWindow(), "Playlist", true);
+        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        if (root == null) return false;
+        
+        // 1. Try specific descriptive text inside compose_view
+        List<AccessibilityNodeInfo> composeViews = root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/compose_view");
+        if (!composeViews.isEmpty()) {
+            if (findAndClickByTextRecursive(composeViews.get(0), "Playlist", true)) {
+                Log.i(TAG, "[NAV] Clicked 'Playlist' inside compose_view");
+                return true;
+            }
+            if (findAndClickByTextRecursive(composeViews.get(0), "Create a playlist with songs or episodes", true)) {
+                Log.i(TAG, "[NAV] Clicked descriptive text inside compose_view");
+                return true;
+            }
+        }
+        
+        // 2. Global fallback
+        if (findAndClickByTextRecursive(root, "Create a playlist with songs or episodes", true)) {
+            Log.i(TAG, "[NAV] Clicked Create Playlist option via global descriptive text");
+            return true;
+        }
+        
+        return findAndClickByTextRecursive(root, "Playlist", true);
     }
 
     /**
      * Clicks the "Add playlist to Your Library" button.
+     * Collapses the player if the Now Playing screen is blocking the view.
      */
     public static boolean clickAddToLibrary(SpotifyAccessibilityService service) {
         AccessibilityNodeInfo root = service.getRootInActiveWindow();
         if (root == null) return false;
 
-        // Use the specific resource ID and content-desc provided
+        // 1. If Now Playing is visible, collapse it using the reliable button click (used in Follow logic)
+        if (isNowPlayingVisible(service)) {
+            Log.i(TAG, "[NAV] Now Playing is visible, collapsing player before Add to Library...");
+            
+            boolean collapsed = false;
+            // Try specific collapse button by ID
+            List<AccessibilityNodeInfo> collapseBtns = root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/collapse_button");
+            if (!collapseBtns.isEmpty() && performClick(collapseBtns.get(0))) {
+                collapsed = true;
+            } 
+            
+            // Try by description "Collapse"
+            if (!collapsed) {
+                AccessibilityNodeInfo collapseByDesc = findByContentDescription(root, "Collapse");
+                if (collapseByDesc != null && performClick(collapseByDesc)) {
+                    collapsed = true;
+                }
+            }
+
+            // Fallback to header click (same as Follow logic)
+            if (!collapsed) {
+                List<AccessibilityNodeInfo> headers = root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/player_overlay_header");
+                if (!headers.isEmpty()) {
+                    if (!performClick(headers.get(0))) {
+                        clickFirstClickableChild(headers.get(0));
+                    }
+                }
+            }
+            
+            SystemClock.sleep(1000); // Wait for transition
+            root = service.getRootInActiveWindow();
+            if (root == null) return false;
+        }
+
+        // 2. Try global search by content description
+        if (clickNodeByDesc(root, "Add playlist to Your Library")) {
+            Log.i(TAG, "[NAV] Clicked Add to Library via description");
+            return true;
+        }
+
+        // 3. Fallback: Search inside compose_view
         List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId("com.spotify.music:id/compose_view");
         for (AccessibilityNodeInfo node : nodes) {
             CharSequence desc = node.getContentDescription();
             if (desc != null && desc.toString().equalsIgnoreCase("Add playlist to Your Library")) {
                 if (performClick(node)) {
-                    Log.i("SpotifyBot", "[AUTO] Clicked Add to Library");
+                    Log.i(TAG, "[NAV] Clicked Add to Library inside compose_view");
                     return true;
                 }
             }
@@ -1257,23 +1514,55 @@ public class SpotifyNavigator {
         if (root == null) return false;
 
         String[] likeIds = {
+            ID_HEART_BUTTON,
+            ID_NPB_HEART_BUTTON,
             "com.spotify.music:id/button_add",
-            "com.spotify.music:id/button_heart",
-            "com.spotify.music:id/heart_button"
+            "com.spotify.music:id/button_heart"
         };
 
         for (String id : likeIds) {
             List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
-            for (AccessibilityNodeInfo node : nodes) {
-                CharSequence desc = node.getContentDescription();
-                if (desc != null) {
-                    String d = desc.toString().toLowerCase();
-                    // Content descriptions vary by locale but usually contain "Remove" or "Liked" or "Added" when liked
-                    if (d.contains("remove") || d.contains("liked") || d.contains("added")) {
-                        return true;
+            if (nodes != null) {
+                for (AccessibilityNodeInfo node : nodes) {
+                    CharSequence desc = node.getContentDescription();
+                    if (desc != null) {
+                        String d = desc.toString().toLowerCase();
+                        Log.d(TAG, "[LIKE_CHECK] ID=" + id + " DESC=" + d);
+                        // Expanded keywords for "Liked" state (User confirmed "Item added")
+                        if (d.contains("remove") || d.contains("liked") || d.contains("added") || 
+                            d.contains("library") || d.contains("save") || d.contains("item")) {
+                            Log.i(TAG, "[LIKE_MATCH] Found liked state with desc: " + d);
+                            for (AccessibilityNodeInfo n : nodes) n.recycle();
+                            return true;
+                        }
                     }
                 }
+                for (AccessibilityNodeInfo n : nodes) n.recycle();
             }
+        }
+
+        // Final fallback: Look for ANY node that might be a heart button based on ID contains
+        return checkFuzzyLikeState(root);
+    }
+
+    private static boolean checkFuzzyLikeState(AccessibilityNodeInfo root) {
+        if (root == null) return false;
+        
+        for (int i = 0; i < root.getChildCount(); i++) {
+            AccessibilityNodeInfo child = root.getChild(i);
+            if (child == null) continue;
+
+            CharSequence desc = child.getContentDescription();
+            if (desc != null) {
+                String d = desc.toString().toLowerCase();
+                // Extremely broad check for the "Liked" state
+                if (d.contains("item added") || (d.contains("remove") && d.contains("liked"))) {
+                    Log.i(TAG, "[LIKE_MATCH] Fuzzy matched via global desc: " + d);
+                    return true;
+                }
+            }
+            
+            if (checkFuzzyLikeState(child)) return true;
         }
         return false;
     }
@@ -1293,10 +1582,11 @@ public class SpotifyNavigator {
                     (nodeText != null && nodeText.toString().toUpperCase().contains(text.toUpperCase()));
         }
 
-        if (match && node.isClickable()) {
-            node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-            Log.i(TAG, "[NAV] Clicked element with text: " + text);
-            return true;
+        if (match) {
+            if (performClick(node)) {
+                Log.i(TAG, "[NAV] Clicked element with text: " + text);
+                return true;
+            }
         }
 
         for (int i = 0; i < node.getChildCount(); i++) {

@@ -333,3 +333,20 @@ async def relaunch_bot_app(device_id: str) -> dict:
     output = (stop_out + launch_out).decode("utf-8", errors="replace").strip()
     error = (stop_err + launch_err).decode("utf-8", errors="replace").strip()
     return {"success": success, "output": output, "error": error}
+
+
+async def force_stop_spotify(device_id: str) -> bool:
+    """Force-stop Spotify app on the device to clear it from recents."""
+    try:
+        code, _, _ = await _run_subprocess_timed(
+            _adb_executable(),
+            "-s",
+            device_id,
+            "shell",
+            "am",
+            "force-stop",
+            "com.spotify.music",
+        )
+        return code == 0
+    except Exception:
+        return False

@@ -246,19 +246,28 @@ public class SpotifyAccessibilityService extends AccessibilityService {
     private AccessibilityNodeInfo findLikeButton(AccessibilityNodeInfo root) {
         if (root == null) return null;
 
-        List<AccessibilityNodeInfo> byId = root.findAccessibilityNodeInfosByViewId(LIKE_BUTTON_ID);
-        if (byId != null && !byId.isEmpty()) {
-            Log.d(TAG, "[LIKE_SEARCH] found by ID count=" + byId.size());
-            return byId.get(0);
+        String[] ids = {
+            SpotifyNavigator.ID_HEART_BUTTON,
+            SpotifyNavigator.ID_NPB_HEART_BUTTON,
+            "com.spotify.music:id/button_add",
+            "com.spotify.music:id/button_heart",
+            LIKE_BUTTON_ID
+        };
+
+        for (String id : ids) {
+            List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByViewId(id);
+            if (nodes != null && !nodes.isEmpty()) {
+                Log.d(TAG, "[LIKE_SEARCH] found by ID: " + id);
+                return nodes.get(0);
+            }
         }
 
         List<AccessibilityNodeInfo> byDesc = root.findAccessibilityNodeInfosByText(LIKE_BUTTON_DESC);
         if (byDesc != null && !byDesc.isEmpty()) {
-            Log.d(TAG, "[LIKE_SEARCH] found by DESC count=" + byDesc.size());
+            Log.d(TAG, "[LIKE_SEARCH] found by DESC: " + LIKE_BUTTON_DESC);
             return byDesc.get(0);
         }
 
-        Log.e(TAG, "[LIKE_SEARCH] button not found by ID or DESC");
         return null;
     }
 
@@ -283,20 +292,28 @@ public class SpotifyAccessibilityService extends AccessibilityService {
                         + " enabled=" + likeBtn.isEnabled()
         );
 
-        String desc = likeBtn.getContentDescription() != null
-                ? likeBtn.getContentDescription().toString().toLowerCase()
-                : "";
-        String text = likeBtn.getText() != null
-                ? likeBtn.getText().toString().toLowerCase()
-                : "";
+        if (SpotifyNavigator.isCurrentTrackLiked(this)) {
+            Log.i(TAG, "[LIKE_SKIP] reason=already_liked (Navigator check) ts=" + System.currentTimeMillis());
+            updateLikeResult("already_liked", "already_liked");
+            triggerLikeFlow = false;
+            return;
+        }
+
+        CharSequence descSeq = likeBtn.getContentDescription();
+        String desc = descSeq != null ? descSeq.toString().toLowerCase() : "";
+        
+        CharSequence textSeq = likeBtn.getText();
+        String text = textSeq != null ? textSeq.toString().toLowerCase() : "";
+
         boolean alreadyLiked = desc.contains("remove")
+                || desc.contains("liked")
                 || desc.contains("added")
-                || desc.contains("saved")
                 || text.contains("remove")
-                || text.contains("added")
-                || text.contains("saved");
+                || text.contains("liked")
+                || text.contains("added");
+
         if (alreadyLiked) {
-            Log.i(TAG, "[LIKE_SKIP] reason=already_liked ts=" + System.currentTimeMillis());
+            Log.i(TAG, "[LIKE_SKIP] reason=already_liked (Description check) ts=" + System.currentTimeMillis());
             updateLikeResult("already_liked", "already_liked");
             triggerLikeFlow = false;
             return;

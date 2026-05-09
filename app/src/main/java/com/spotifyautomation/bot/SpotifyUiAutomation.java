@@ -33,6 +33,7 @@ public final class SpotifyUiAutomation {
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final ExecutorService EXECUTOR = Executors.newSingleThreadExecutor();
     private static volatile boolean stopSessionRequested = false;
+    private static String lastReportedTrack = "";
 
     public static void requestStopSession() {
         stopSessionRequested = true;
@@ -182,6 +183,13 @@ public final class SpotifyUiAutomation {
         boolean likeSong = (params != null) && params.optBoolean("like_song", false);
 
         callback.onStep(cmdId, devId, "STEP_STARTED", "Starting " + searchType + " flow for " + artistName);
+        
+        // CLEANUP: If Now Playing is covering the UI, swipe it down first
+        if (SpotifyNavigator.isNowPlayingVisible(service)) {
+            Log.i(TAG, "[CLEANUP] Now Playing detected. Collapsing...");
+            SpotifyNavigator.swipeDown(service);
+        }
+
         HumanBehaviorEngine.applyRandomDelay(2000, 4000);
 
         // 1. Navigation to Search
@@ -236,26 +244,36 @@ public final class SpotifyUiAutomation {
                         SystemClock.sleep(1500);
                     }
 
-                    // 3. Trigger Playback
-                    if ("RADIO".equals(mode)) {
-                        // Optimized: Use the 3-dots menu instead of searching for a playlist
-                        if (!SpotifyNavigator.openArtistRadio(service)) {
-                            // Fallback: If menu fails, try the main play button anyway
+                    // 3. Trigger Playback (Skip if searching for a specific SONG, as the click above already started it)
+                    if (!"SONG".equals(searchType)) {
+                        if ("RADIO".equals(mode)) {
+                            // Optimized: Use the 3-dots menu instead of searching for a playlist
+                            if (!SpotifyNavigator.openArtistRadio(service)) {
+                                // Fallback: If menu fails, try the main play button anyway
+                                SpotifyNavigator.findAndClickMainPlay(service);
+                            }
+                        } else if ("THIS_IS".equals(mode)) {
+                            // NEW: Browse the artist page to find the playlist (Human Behavior)
+                            if (!SpotifyNavigator.findAndPlayThisIsPlaylist(service, artistName)) {
+                                // Fallback: If browsing fails, just shuffle the catalog
+                                SpotifyNavigator.findAndClickMainPlay(service);
+                            }
+                        } else {
+                            // CATALOG mode: just hit the main shuffle button
                             SpotifyNavigator.findAndClickMainPlay(service);
                         }
-                    } else if ("THIS_IS".equals(mode)) {
-                        // NEW: Browse the artist page to find the playlist (Human Behavior)
-                        if (!SpotifyNavigator.findAndPlayThisIsPlaylist(service, artistName)) {
-                            // Fallback: If browsing fails, just shuffle the catalog
-                            SpotifyNavigator.findAndClickMainPlay(service);
-                        }
-                    } else {
-                        // CATALOG mode: just hit the main shuffle button
-                        SpotifyNavigator.findAndClickMainPlay(service);
                     }
 
                     // 4. Verification & Like
                     verifyPlayback(cmdId, devId, artistName, callback);
+
+                    // Immediate Track Update for Frontend Sync
+                    String initialTrack = SpotifyNavigator.getCurrentTrackInfo(service.getRootInActiveWindow());
+                    if (initialTrack != null && !initialTrack.contains("Unknown")) {
+                        boolean isLiked = SpotifyNavigator.isCurrentTrackLiked(service);
+                        callback.onStep(cmdId, devId, "TRACK_UPDATE", initialTrack + "|isLiked=" + isLiked);
+                        lastReportedTrack = initialTrack;
+                    }
 
                     if (likeSong) {
                         Log.i(TAG, "[AUTO] Triggering automatic Like for current song...");
@@ -289,7 +307,8 @@ public final class SpotifyUiAutomation {
 
             if (!bar.isEmpty() && currentInfo != null && !currentInfo.contains("Unknown")) {
                 // SUCCESS: Bar is visible and we have track data
-                callback.onDone(cmdId, devId, "SUCCESS", "Playing: " + currentInfo, true, currentInfo, "");
+                boolean isLiked = SpotifyNavigator.isCurrentTrackLiked(service);
+                callback.onDone(cmdId, devId, "SUCCESS", "Playing: " + currentInfo, true, currentInfo, isLiked ? "ALREADY_LIKED" : "NOT_LIKED");
                 return;
             }
         }
@@ -418,6 +437,13 @@ public final class SpotifyUiAutomation {
 
         String playlistName = payload.optString("playlist_name", payload.optString("search_query", ""));
         callback.onStep(cmdId, devId, "STEP_STARTED", "Starting Playlist flow for: " + playlistName);
+
+        // CLEANUP: If Now Playing is covering the UI, swipe it down first
+        if (SpotifyNavigator.isNowPlayingVisible(service)) {
+            Log.i(TAG, "[CLEANUP] Now Playing detected. Collapsing...");
+            SpotifyNavigator.swipeDown(service);
+        }
+
         HumanBehaviorEngine.applyRandomDelay(2000, 4000);
 
         // 1. Navigation to Search
@@ -481,6 +507,13 @@ public final class SpotifyUiAutomation {
 
         String albumName = payload.optString("album_name", payload.optString("search_query", ""));
         callback.onStep(cmdId, devId, "STEP_STARTED", "Starting Album flow for: " + albumName);
+
+        // CLEANUP: If Now Playing is covering the UI, swipe it down first
+        if (SpotifyNavigator.isNowPlayingVisible(service)) {
+            Log.i(TAG, "[CLEANUP] Now Playing detected. Collapsing...");
+            SpotifyNavigator.swipeDown(service);
+        }
+
         HumanBehaviorEngine.applyRandomDelay(2000, 4000);
 
         // 1. Navigation to Search
@@ -534,6 +567,7 @@ public final class SpotifyUiAutomation {
         }
     }
 
+    private static volatile boolean isSessionPaused = false;
     private static volatile String pendingControlAction = null;
 
     public static void requestControlAction(String action) {
@@ -551,9 +585,11 @@ public final class SpotifyUiAutomation {
             long endTimeMs = payload.optLong("end_time_ms", 0);
 
             stopSessionRequested = false;
+            isSessionPaused = false;
             pendingControlAction = null;
             callback.onStep(cmdId, devId, "SESSION_START", "Starting autonomous session loop");
 
+            // ... (Initial Playback logic omitted for brevity, keeping same)
             // 1. Initial Playback Trigger
             String commandType = payload.optString("command_type", "SEARCH_AND_PLAY");
             ResultCallback initialCallback = new ResultCallback() {
@@ -571,44 +607,79 @@ public final class SpotifyUiAutomation {
                 executePlayFromArtist(cmdId, devId, payload, initialCallback);
             }
 
-            String lastReportedTrack = "";
+            lastReportedTrack = "";
             long lastMonitorTime = 0;
 
+            // Trigger an immediate track update to sync dashboard
+            SpotifyAccessibilityService initialService = SpotifyAccessibilityService.getInstance();
+            if (initialService != null) {
+                String initialTrack = SpotifyNavigator.getCurrentTrackInfo(initialService.getRootInActiveWindow());
+                if (initialTrack != null && !initialTrack.contains("Unknown")) {
+                    boolean isLiked = SpotifyNavigator.isCurrentTrackLiked(initialService);
+                    callback.onStep(cmdId, devId, "TRACK_UPDATE", initialTrack + "|isLiked=" + isLiked);
+                    lastReportedTrack = initialTrack;
+                }
+            }
+
             // 2. Monitoring and Interrupt Loop
-            while (!stopSessionRequested && System.currentTimeMillis() < endTimeMs) {
+            while (!stopSessionRequested) {
+                long now = System.currentTimeMillis();
+                if (now >= endTimeMs) {
+                    Log.i(TAG, "[SESSION] Target end time reached. Stopping session.");
+                    break;
+                }
+
                 SpotifyAccessibilityService service = SpotifyAccessibilityService.getInstance();
                 if (service != null) {
                     // Check for Remote Control Interrupts
                     if (pendingControlAction != null) {
                         String action = pendingControlAction;
-                        pendingControlAction = null; // Clear flag
+                        pendingControlAction = null; 
                         Log.i(TAG, "[SESSION] Executing interrupt: " + action);
                         
                         if ("SKIP".equals(action)) {
                             SpotifyNavigator.skipTrack(service);
+                            SystemClock.sleep(2500); // Wait for UI to transition
+                            String newTrack = SpotifyNavigator.getCurrentTrackInfo(service.getRootInActiveWindow());
+                            if (newTrack != null && !newTrack.contains("Unknown")) {
+                                boolean isLiked = SpotifyNavigator.isCurrentTrackLiked(service);
+                                callback.onStep(cmdId, devId, "TRACK_UPDATE", newTrack + "|LIKED=" + isLiked);
+                                lastReportedTrack = newTrack;
+                            }
                         } else if ("LIKE".equals(action)) {
-                            SpotifyNavigator.findAndClickLike(service);
+                            String likeStatus = SpotifyNavigator.findAndClickLike(service);
+                            callback.onStep(cmdId, devId, "LIKE_UPDATE", likeStatus);
                         } else if ("FOLLOW".equals(action)) {
-                            SpotifyNavigator.clickFollowOnArtistPage(service);
+                            String followStatus = SpotifyNavigator.clickFollowOnArtistPage(service);
+                            callback.onStep(cmdId, devId, "FOLLOW_UPDATE", followStatus);
                         } else if ("ADD_TO_LIBRARY".equals(action)) {
                             SpotifyNavigator.clickAddToLibrary(service);
+                        } else if ("PAUSE".equals(action)) {
+                            isSessionPaused = true;
+                            SpotifyNavigator.pauseTrack(service);
+                            callback.onStep(cmdId, devId, "SESSION_PAUSED", "Session suspended by user");
+                        } else if ("RESUME".equals(action)) {
+                            isSessionPaused = false;
+                            SpotifyNavigator.playTrack(service);
+                            callback.onStep(cmdId, devId, "SESSION_RESUMED", "Session resumed");
                         }
-                        SystemClock.sleep(2000); // Wait for action to settle
+                        SystemClock.sleep(1000); // Shorter wait for action to settle
                     }
 
-                    // Periodic Track Update (Every 15s)
-                    if (System.currentTimeMillis() - lastMonitorTime > 15000) {
+                    // Only monitor/auto-recover if NOT paused and session still valid
+                    if (!isSessionPaused && now - lastMonitorTime > 15000) {
                         String currentTrack = SpotifyNavigator.getCurrentTrackInfo(service.getRootInActiveWindow());
                         
                         if (currentTrack != null && !currentTrack.equals(lastReportedTrack) && !currentTrack.contains("Unknown")) {
                             boolean isLiked = SpotifyNavigator.isCurrentTrackLiked(service);
-                            String statusMsg = currentTrack + "|LIKED=" + isLiked;
+                            // New descriptive format: "Track Name|isLiked=true/false"
+                            String statusMsg = currentTrack + "|isLiked=" + isLiked;
                             callback.onStep(cmdId, devId, "TRACK_UPDATE", statusMsg);
                             lastReportedTrack = currentTrack;
                         }
 
-                        // Smart Recovery: If music stopped (no info)
-                        if (currentTrack == null || currentTrack.contains("Unknown")) {
+                        // Smart Recovery: Only if we have at least 10s left
+                        if ((currentTrack == null || currentTrack.contains("Unknown")) && (endTimeMs - System.currentTimeMillis() > 10000)) {
                             Log.w(TAG, "[SESSION] Music appears to have stopped. Attempting to resume...");
                             if ("PLAY_PLAYLIST".equals(commandType)) {
                                 executePlayFromPlaylist(cmdId, devId, payload, initialCallback);
@@ -617,12 +688,18 @@ public final class SpotifyUiAutomation {
                             } else {
                                 executePlayFromArtist(cmdId, devId, payload, initialCallback);
                             }
-                            SystemClock.sleep(5000);
                         }
                         lastMonitorTime = System.currentTimeMillis();
                     }
                 }
-                SystemClock.sleep(1000); // Check for interrupts every 1s
+                
+                // Fine-grained sleep to check endTimeMs frequently
+                long timeToWait = Math.min(1000, endTimeMs - System.currentTimeMillis());
+                if (timeToWait > 0) {
+                    SystemClock.sleep(timeToWait);
+                } else {
+                    break;
+                }
             }
 
             // 3. Final Cleanup: Ensure playback is paused
@@ -652,26 +729,48 @@ public final class SpotifyUiAutomation {
         String playlistName = payload.optString("playlist_name", payload.optString("search_query", "New Playlist"));
         callback.onStep(cmdId, devId, "STARTING", "Creating playlist: " + playlistName);
 
-        // 1. Navigate to Library
-        if (!SpotifyNavigator.navigateToLibrary(service)) {
-            callback.onDone(cmdId, devId, "FAILED", "Could not find Library tab", false, "", "NAV_LIB_FAILED");
-            return;
+        // CLEANUP: If Now Playing is covering the UI, swipe it down first
+        if (SpotifyNavigator.isNowPlayingVisible(service)) {
+            Log.i(TAG, "[CLEANUP] Now Playing detected. Collapsing...");
+            SpotifyNavigator.swipeDown(service);
         }
-        SystemClock.sleep(1000);
 
-        // 2. Click Create (+) Icon
-        if (!SpotifyNavigator.clickCreatePlaylistIcon(service)) {
-            callback.onDone(cmdId, devId, "FAILED", "Could not find '+' button", false, "", "BTN_MISSING");
-            return;
+        // 0. Ensure Spotify is open
+        if (!SpotifyNavigator.isSpotifyInForeground(service)) {
+            Log.i(TAG, "[NAV] Spotify not in foreground. Launching...");
+            SpotifyNavigator.launchSpotify(service);
+            SystemClock.sleep(3000);
         }
-        SystemClock.sleep(800);
 
-        // 3. Select "Playlist" option
-        if (!SpotifyNavigator.clickCreatePlaylistOption(service)) {
-            callback.onDone(cmdId, devId, "FAILED", "Could not find 'Playlist' option", false, "", "OPTION_MISSING");
-            return;
+        // 0b. SMART CHECK: If the "Playlist" option is ALREADY open, skip navigation!
+        if (SpotifyNavigator.clickCreatePlaylistOption(service)) {
+            Log.i(TAG, "[NAV] Playlist option already visible. Skipping navigation.");
+        } else {
+            // 1. Navigate to Library (Standard Path)
+            if (!SpotifyNavigator.navigateToLibrary(service)) {
+                callback.onDone(cmdId, devId, "FAILED", "Could not find Library tab", false, "", "NAV_LIB_FAILED");
+                return;
+            }
+            SystemClock.sleep(1500);
+
+            // 2. Click Create (+) Icon
+            if (!SpotifyNavigator.clickCreatePlaylistIcon(service)) {
+                callback.onDone(cmdId, devId, "FAILED", "Could not find '+' button in Library", false, "", "BTN_MISSING");
+                return;
+            }
+            
+            SystemClock.sleep(4000);
+
+            // 3. Select "Playlist" option
+            if (!SpotifyNavigator.clickCreatePlaylistOption(service)) {
+                SystemClock.sleep(1500);
+                if (!SpotifyNavigator.clickCreatePlaylistOption(service)) {
+                    callback.onDone(cmdId, devId, "FAILED", "Could not find 'Playlist' option", false, "", "OPTION_MISSING");
+                    return;
+                }
+            }
         }
-        SystemClock.sleep(1500);
+        SystemClock.sleep(2500);
 
         // 4. Enter Name
         AccessibilityNodeInfo nameInput = SpotifyNavigator.findEditableNode(service.getRootInActiveWindow());
